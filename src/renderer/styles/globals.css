@@ -1,0 +1,293 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Color tokens are stored as space-separated RGB channels so Tailwind opacity
+ * modifiers work (e.g. `bg-claude-surface/70`). Use them in plain CSS as
+ * `rgb(var(--token))` or `rgb(var(--token) / 0.5)`.
+ */
+:root {
+  --bg-canvas: 250 249 245;
+  --bg-sidebar: 242 240 232;
+  --bg-surface: 255 255 255;
+  --bg-elevated: 245 243 236;
+  --border-subtle: 230 227 216;
+  --border-strong: 213 208 195;
+  --text-primary: 31 30 28;
+  --text-muted: 107 104 96;
+  --text-faint: 135 131 122;
+  --accent: 217 119 87;
+  --accent-hover: 198 104 73;
+  color-scheme: light;
+}
+
+.dark {
+  --bg-canvas: 25 25 24;
+  --bg-sidebar: 20 20 19;
+  --bg-surface: 34 33 31;
+  --bg-elevated: 42 41 38;
+  --border-subtle: 48 47 43;
+  --border-strong: 66 64 59;
+  --text-primary: 236 233 225;
+  --text-muted: 158 154 144;
+  --text-faint: 133 130 122;
+  --accent: 217 119 87;
+  --accent-hover: 198 104 73;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    Inter, sans-serif;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Keyboard focus: visible ring for anything focused from the keyboard. */
+:focus-visible {
+  outline: 2px solid rgb(var(--accent) / 0.6);
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+}
+
+/* Overlay-style scrollbars: only visible while hovering the scroll area. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 9999px;
+  background-clip: content-box;
+  background-color: transparent;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background-color: rgb(var(--text-muted) / 0.28);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgb(var(--text-muted) / 0.5);
+}
+
+@layer utilities {
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Long titles fade out at the right edge instead of ending in "…". */
+  .fade-truncate {
+    overflow: hidden;
+    white-space: nowrap;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  }
+}
+
+/* The center column is a size container so its header can adapt to its own width. */
+.center-column {
+  container-type: inline-size;
+}
+
+@container (max-width: 680px) {
+  .pill-label {
+    display: none;
+  }
+}
+
+/* Markdown inside chat replies. Kept in the components layer so utilities can override it. */
+@layer components {
+  .claude-prose {
+    line-height: 1.7;
+    font-size: 15px;
+    word-break: break-word;
+  }
+
+  .claude-prose p {
+    margin: 0.6em 0;
+  }
+
+  .claude-prose > :first-child {
+    margin-top: 0;
+  }
+
+  .claude-prose > :last-child {
+    margin-bottom: 0;
+  }
+
+  .claude-prose strong {
+    font-weight: 600;
+  }
+
+  .claude-prose a {
+    color: rgb(var(--accent));
+    text-decoration: underline;
+    text-decoration-color: rgb(var(--accent) / 0.35);
+    text-underline-offset: 2px;
+  }
+
+  .claude-prose a:hover {
+    text-decoration-color: rgb(var(--accent));
+  }
+
+  .claude-prose h1,
+  .claude-prose h2,
+  .claude-prose h3,
+  .claude-prose h4 {
+    font-weight: 600;
+    line-height: 1.35;
+    margin: 1.1em 0 0.45em;
+  }
+
+  .claude-prose h1 {
+    font-size: 1.32em;
+  }
+
+  .claude-prose h2 {
+    font-size: 1.18em;
+  }
+
+  .claude-prose h3 {
+    font-size: 1.06em;
+  }
+
+  .claude-prose h4 {
+    font-size: 1em;
+  }
+
+  .claude-prose ul,
+  .claude-prose ol {
+    margin: 0.55em 0;
+    padding-left: 1.4em;
+  }
+
+  .claude-prose ul {
+    list-style: disc;
+  }
+
+  .claude-prose ol {
+    list-style: decimal;
+  }
+
+  .claude-prose ul ul {
+    list-style: circle;
+  }
+
+  .claude-prose li {
+    margin: 0.25em 0;
+  }
+
+  .claude-prose li::marker {
+    color: rgb(var(--text-muted));
+  }
+
+  .claude-prose li > ul,
+  .claude-prose li > ol {
+    margin: 0.2em 0;
+  }
+
+  .claude-prose .contains-task-list {
+    list-style: none;
+    padding-left: 0.2em;
+  }
+
+  .claude-prose input[type='checkbox'] {
+    margin-right: 0.45em;
+    vertical-align: -1px;
+    accent-color: rgb(var(--accent));
+  }
+
+  .claude-prose blockquote {
+    margin: 0.75em 0;
+    padding: 0.1em 0 0.1em 0.9em;
+    border-left: 3px solid rgb(var(--border-strong));
+    color: rgb(var(--text-muted));
+  }
+
+  .claude-prose hr {
+    border: 0;
+    border-top: 1px solid rgb(var(--border-subtle));
+    margin: 1.25em 0;
+  }
+
+  .claude-prose img {
+    max-width: 100%;
+    border-radius: 0.5rem;
+  }
+
+  .claude-prose pre {
+    margin: 0.75em 0;
+    padding: 0.85rem 1rem;
+    border-radius: 0.75rem;
+    background: rgb(var(--bg-elevated));
+    border: 1px solid rgb(var(--border-subtle));
+    overflow-x: auto;
+    font-family: 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  .claude-prose code {
+    font-family: 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+    font-size: 0.86em;
+    padding: 0.12em 0.38em;
+    border-radius: 0.35rem;
+    background: rgb(var(--bg-elevated));
+  }
+
+  .claude-prose pre code {
+    padding: 0;
+    background: transparent;
+    font-size: inherit;
+  }
+
+  .claude-prose table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 0.75em 0;
+    font-size: 13px;
+  }
+
+  .claude-prose th,
+  .claude-prose td {
+    border: 1px solid rgb(var(--border-subtle));
+    padding: 0.42rem 0.65rem;
+    text-align: left;
+  }
+
+  .claude-prose th {
+    font-weight: 600;
+    background: rgb(var(--bg-elevated));
+  }
+}
