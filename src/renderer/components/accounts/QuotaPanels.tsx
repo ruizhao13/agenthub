@@ -22,12 +22,25 @@ function resetText(ts: number): string {
   return when.endsWith('后') ? `${when}重置` : `${when} 重置`
 }
 
-/** One line per window the plan has: its name, a bar of what is used, and when it starts over. */
+/**
+ * One line per window the plan has: its name, a bar of what is used, and when it starts over.
+ * A window that has started over since it was read shows no number: its use since is unknown.
+ */
 export const QuotaBars: React.FC<{ quota: AccountQuota }> = ({ quota }) => (
   <div className="space-y-1">
     {quota.windows.map((w, i) => {
-      const pct = Math.round(w.usedPercent)
       const label = quotaWindowLabel(w.windowMinutes)
+      if (w.resetsAt && w.resetsAt <= Date.now()) {
+        return (
+          <div key={i} className="flex items-center gap-2 text-2xs text-claude-muted">
+            <span className="w-9 shrink-0">{label}</span>
+            <div className="h-1.5 w-28 shrink-0 rounded-full bg-claude-text/[0.08]" />
+            <span className="w-8 shrink-0 text-right">—</span>
+            <span className="truncate">已重置，用量要等下次查到</span>
+          </div>
+        )
+      }
+      const pct = Math.round(w.usedPercent)
       const tone = quotaTone(pct)
       return (
         <div key={i} className="flex items-center gap-2 text-2xs text-claude-muted">
@@ -124,6 +137,33 @@ export const CodexQuotaPanel: React.FC<{ acct: AccountProfile }> = ({ acct }) =>
           <RefreshCw className={`h-3 w-3 ${asked ? 'animate-spin' : ''}`} />
         </button>
       </div>
+    </div>
+  )
+}
+
+/**
+ * A Claude card's quota, as Claude Code last reported it during a turn on this account (it
+ * reports whenever the numbers change). Use in other apps counts too, but shows up here only
+ * after the next turn in AgentHub.
+ */
+export const ClaudeQuotaPanel: React.FC<{ acct: AccountProfile }> = ({ acct }) => {
+  const q = acct.quota
+  if (!q || q.windows.length === 0) {
+    return (
+      <p className="mt-2 text-2xs text-claude-faint">
+        用这个号聊一轮后，这里会显示 5 小时和本周的用量
+      </p>
+    )
+  }
+  return (
+    <div className="mt-2.5 space-y-1.5">
+      <QuotaBars quota={q} />
+      <p
+        className="text-2xs text-claude-faint"
+        title="Claude Code 在对话时报告的用量。在别的 App 里用掉的，要等下次在这里对话才会更新。"
+      >
+        {formatMessageTime(q.checkedAt)}对话时查到
+      </p>
     </div>
   )
 }

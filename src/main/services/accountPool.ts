@@ -7,12 +7,14 @@ import { app, safeStorage, shell } from 'electron'
 import type {
   AccountKind,
   AccountProfile,
+  AccountQuota,
   CreateSubscriptionAccountInput,
   ImportTokenAccountInput,
   SaveApiEndpointAccountInput
 } from '@shared/types'
 import { maskSecret, parseTokenText } from '@shared/tokenText'
 import { buildEnhancedPath, resolveClaudeBinary } from './claudeBinary'
+import { claudeQuotaFrom } from './claudeUsage'
 import { readJsonWithRecovery, writeJsonAtomic } from './jsonStore'
 import {
   linkSharedDir,
@@ -56,6 +58,8 @@ export interface StoredAccountRecord {
   createdAt: number
   tokenMode?: 'oauth' | 'api_key'
   tokenFingerprint?: string
+  /** What Claude Code last reported about this login's quota windows during a turn. */
+  quota?: AccountQuota
 }
 
 interface RegistryFile {
@@ -258,7 +262,8 @@ export class AccountPoolManager {
       lastUsedAt: record.lastUsedAt,
       symlinksHealthy,
       createdAt: record.createdAt,
-      tokenMode: record.tokenMode
+      tokenMode: record.tokenMode,
+      quota: record.quota ?? null
     }
     return profile
   }
@@ -689,6 +694,21 @@ export class AccountPoolManager {
     rec.lastRateLimitMessage = message
     this.saveRegistry()
     return this.toPublicProfile(rec)
+  }
+
+  /**
+   * Claude Code reported the quota windows of the login a turn ran on. Kept only for a slot
+   * with one fixed login (a subscription, an imported token): on any other the account
+   * behind it can change from turn to turn. Returns whether anything was recorded.
+   */
+  public noteClaudeQuota(accountId: string, rateLimitInfo: unknown): boolean {
+    const rec = this.registry.accounts.find((a) => a.id === accountId)
+    if (!rec || (rec.kind !== 'subscription' && rec.kind !== 'oauth_token')) return false
+    const next = claudeQuotaFrom(rateLimitInfo, rec.quota)
+    if (!next) return false
+    rec.quota = next
+    this.saveRegistry()
+    return true
   }
 
   public clearAccountRateLimit(accountId: string): AccountProfile | null {

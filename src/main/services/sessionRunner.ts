@@ -1163,6 +1163,14 @@ export class ClaudeSessionRunner {
       bindDiscoveredSession(msg.session_id)
     }
 
+    // Claude Code reports the account's quota windows whenever they change (the SDK's types
+    // predate this message): keep them for the account cards and the account menu
+    if ((msg as { type: string }).type === 'rate_limit_event') {
+      const info = (msg as { rate_limit_info?: unknown }).rate_limit_info
+      if (this.accountPool.noteClaudeQuota(accountId, info)) this.onAccountsChanged()
+      return
+    }
+
     if (msg.type === 'system' && msg.subtype === 'init') {
       if (msg.model) ctx.setModel(msg.model)
       this.noteReportedMode(runHandle, msg.permissionMode, accountId, accountLabel, true)

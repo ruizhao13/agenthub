@@ -47,7 +47,7 @@ import {
   type WorkbenchTab
 } from '@renderer/store/useWorkbenchStore'
 import { modelDisplayName, quotaSummary } from '@renderer/lib/format'
-import { quotaTone } from '@renderer/components/accounts/CodexQuota'
+import { quotaTone } from '@renderer/components/accounts/QuotaPanels'
 
 const MODEL_OPTIONS = [
   { value: 'fable', label: 'Fable 5.2', desc: '最强，适合最难、最长的任务' },
@@ -236,6 +236,7 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
 
   const currentAccount =
     accounts.find((a) => a.id === tab.accountId) || accounts[0]
+  const currentQuota = quotaSummary(currentAccount?.quota)
   const vendor = tab.vendor || 'claude'
   const vendorLabel = VENDOR_LABEL[vendor]
   // A chat stays with its vendor; only a new, empty chat may still pick another one
@@ -432,7 +433,11 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
                 onClick={() => toggleMenu('account')}
                 aria-haspopup="menu"
                 aria-expanded={openMenu === 'account'}
-                title="切换账号"
+                title={
+                  currentQuota
+                    ? `切换账号（这个号${currentQuota.label}已用 ${currentQuota.usedPercent}%）`
+                    : '切换账号'
+                }
                 className={`${PILL} text-claude-text`}
               >
                 <span
@@ -444,6 +449,18 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
                 <span className="max-w-[130px] truncate">
                   {currentAccount?.label || '选择账号'}
                 </span>
+                {/* The current account's fullest window, as last read */}
+                {currentQuota && (
+                  <span
+                    className={`text-2xs tabular-nums ${
+                      currentQuota.usedPercent >= 70
+                        ? quotaTone(currentQuota.usedPercent).text
+                        : 'text-claude-muted'
+                    }`}
+                  >
+                    {currentQuota.text}
+                  </span>
+                )}
                 <ChevronDown className="h-3 w-3 text-claude-muted" />
               </button>
 

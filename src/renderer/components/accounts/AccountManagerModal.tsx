@@ -22,7 +22,7 @@ import type {
 import { maskSecret, parseTokenText } from '@shared/tokenText'
 import { ALL_VENDORS, labelWithinVendor, VENDOR_LABEL, vendorOf } from '@shared/vendors'
 import { useWorkbenchStore } from '@renderer/store/useWorkbenchStore'
-import { CodexQuotaPanel } from './CodexQuota'
+import { ClaudeQuotaPanel, CodexQuotaPanel } from './QuotaPanels'
 import {
   useVendorLoginNotes,
   VendorAddForm,
@@ -674,6 +674,12 @@ export const AccountManagerModal: React.FC = () => {
                             {acct.kind === 'codex_home' && acct.loggedIn && (
                               <CodexQuotaPanel acct={acct} />
                             )}
+                            {/* Claude: a login of its own (a subscription, an imported OAuth token) */}
+                            {acct.loggedIn &&
+                              (acct.kind === 'subscription' ||
+                                (acct.kind === 'oauth_token' && acct.tokenMode !== 'api_key')) && (
+                                <ClaudeQuotaPanel acct={acct} />
+                              )}
                           </div>
 
                           <div className="flex shrink-0 items-center gap-2">

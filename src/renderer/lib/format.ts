@@ -89,12 +89,19 @@ export function planLabel(plan: string): string {
   return known[plan] || plan.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
 }
 
-/** The fullest quota window, for one-line places such as the account menu: 本周 12%. */
+/** The fullest current quota window, for one-line places such as the account menu: 本周 12%. */
 export function quotaSummary(
-  quota: { windows: Array<{ usedPercent: number; windowMinutes: number | null }> } | null | undefined
-): { text: string; usedPercent: number } | null {
-  if (!quota || quota.windows.length === 0) return null
-  const fullest = quota.windows.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a))
+  quota:
+    | { windows: Array<{ usedPercent: number; windowMinutes: number | null; resetsAt: number | null }> }
+    | null
+    | undefined,
+  now = Date.now()
+): { text: string; label: string; usedPercent: number } | null {
+  // A window that has started over since it was read says nothing about now
+  const current = (quota?.windows || []).filter((w) => !w.resetsAt || w.resetsAt > now)
+  if (current.length === 0) return null
+  const fullest = current.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a))
   const pct = Math.round(fullest.usedPercent)
-  return { text: `${quotaWindowLabel(fullest.windowMinutes)} ${pct}%`, usedPercent: pct }
+  const label = quotaWindowLabel(fullest.windowMinutes)
+  return { text: `${label} ${pct}%`, label, usedPercent: pct }
 }
