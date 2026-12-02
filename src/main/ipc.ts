@@ -9,6 +9,7 @@ import type {
   ImportTokenAccountInput,
   PermissionDecisionInput,
   SaveApiEndpointAccountInput,
+  PushPromptPayload,
   SendPromptPayload,
   SetPermissionModeInput,
   StreamEventEnvelope,
@@ -111,6 +112,12 @@ export function registerIpcHandlers(): CoreServices {
   sessionIndex.startWatching((groups) => {
     broadcast('sessions:updated', groups)
   })
+
+  // Claude chats AgentHub ran before it listed them in Claude.app; after startup, off the hot path
+  setTimeout(() => {
+    const listed = sessionIndex.backfillClaudeAppRecords()
+    if (listed > 0) console.log(`[claude-app] Listed ${listed} earlier AgentHub chats in Claude.app`)
+  }, 5000)
 
   teams.startWatching((teamSnapshots) => {
     broadcast('teams:updated', teamSnapshots)
@@ -279,6 +286,9 @@ export function registerIpcHandlers(): CoreServices {
     await vendorRunner.interruptTab(payload.tabId)
     return runner.sendPrompt(payload)
   })
+
+  // A message sent while the tab's Claude turn is still running (Gemini/Codex turns don't take one)
+  ipcMain.handle('runner:push-prompt', (_e, payload: PushPromptPayload) => runner.pushPrompt(payload))
 
   ipcMain.handle('runner:interrupt', async (_e, tabId: string) => {
     const stoppedVendor = await vendorRunner.interruptTab(tabId)

@@ -8,37 +8,16 @@ import type {
   SnapshotTrackedFile
 } from '@shared/types'
 import { agentHubNoteLabel, isAgentHubNote } from '@shared/relay'
+import { parseQuotedPrompt } from '@shared/quotes'
 
 type ToolUseBlock = Extract<ChatContentBlock, { type: 'tool_use' }>
 
-/** Splits AgentHub's `<quoted_context …>` blocks off a recorded user prompt. */
+/** Splits AgentHub's `<quoted_context …>` blocks (and the comments on them) off a recorded prompt. */
 export function parseQuotedContextFromUserText(rawText: string): {
   cleanText: string
   quotes: QuoteItem[]
 } {
-  const quotes: QuoteItem[] = []
-  const regex =
-    /<quoted_context\s+source="([^"]*)"(?:\s+type="([^"]*)")?(?:\s+file="([^"]*)")?(?:\s+lines="([^"]*)")?\s*>\n?([\s\S]*?)\n?<\/quoted_context>\s*/g
-
-  let idx = 0
-  const cleanText = rawText
-    .replace(
-      regex,
-      (_match, sourceLabel, sourceType, filePath, lineRange, body) => {
-        quotes.push({
-          id: `restored_quote_${idx++}`,
-          sourceLabel: sourceLabel || 'Quote',
-          sourceType: (sourceType as QuoteItem['sourceType']) || 'assistant_message',
-          filePath: filePath || undefined,
-          lineRange: lineRange || undefined,
-          text: String(body || '').trim()
-        })
-        return ''
-      }
-    )
-    .trim()
-
-  return { cleanText, quotes }
+  return parseQuotedPrompt(rawText)
 }
 
 export interface UserPromptInfo {
@@ -167,6 +146,45 @@ export function readLastUserPrompt(jsonlPath: string): UserPromptInfo | null {
   }
 }
 
+/** A message sent mid-turn (a `queued_command` prompt: text, or images and text) as a chat message. */
+function queuedPromptMessage(
+  prompt: unknown,
+  id: string,
+  timestamp: number
+): ChatTurnMessage | null {
+  const blocks: ChatContentBlock[] = []
+  const quotes: QuoteItem[] = []
+  const addText = (raw: string): void => {
+    if (isNonPromptText(raw) || raw.startsWith('<command-message>')) return
+    const parsed = parseQuotedContextFromUserText(raw)
+    quotes.push(...parsed.quotes)
+    if (parsed.cleanText) blocks.push({ type: 'text', text: parsed.cleanText })
+  }
+  if (typeof prompt === 'string') {
+    addText(prompt)
+  } else if (Array.isArray(prompt)) {
+    for (const part of prompt) {
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        addText(part.text)
+      } else if (part?.type === 'image' && part.source?.type === 'base64' && part.source?.data) {
+        blocks.push({
+          type: 'image',
+          mediaType: part.source.media_type || 'image/png',
+          data: part.source.data
+        })
+      }
+    }
+  }
+  if (blocks.length === 0 && quotes.length === 0) return null
+  return {
+    id,
+    role: 'user',
+    timestamp,
+    blocks,
+    quotes: quotes.length > 0 ? quotes : undefined
+  }
+}
+
 function toolResultText(content: unknown): string {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
@@ -186,6 +204,20 @@ interface ChainRow {
   type: string
   /** A prompt that starts a turn (typed by the user or sent by AgentHub for them). */
   isPrompt: boolean
+  /** The app that wrote the row, from Claude Code's `entrypoint`: 'Claude.app' or 'AgentHub'. */
+  app?: string
+}
+
+/** How Claude Code names the program that ran it, for the two apps that share these chats. */
+const APP_OF_ENTRYPOINT: Record<string, string> = {
+  'claude-desktop': 'Claude.app',
+  'sdk-ts': 'AgentHub'
+}
+
+/** Two apps continued the chat from the same point: the prompt shown and the other branch's root. */
+interface CrossAppFork {
+  shownPrompt: string
+  hiddenRoot: string
 }
 
 /**
@@ -243,7 +275,8 @@ export class TranscriptParser {
       obj.type === 'user' &&
       (extractUserPrompt(obj) !== null ||
         (typeof obj.message?.content === 'string' && isAgentHubNote(obj.message.content)))
-    this.chain.set(uuid, { parent, logicalParent, type: String(obj.type), isPrompt })
+    const app = typeof obj.entrypoint === 'string' ? APP_OF_ENTRYPOINT[obj.entrypoint] : undefined
+    this.chain.set(uuid, { parent, logicalParent, type: String(obj.type), isPrompt, app })
     // A compaction boundary restarts the chain but is not a second start of the conversation
     if (parent === null && logicalParent) return
     const key = parent ?? ''
@@ -264,9 +297,14 @@ export class TranscriptParser {
    * gives the current branch; where a prompt on it has siblings, the session went back to
    * that point (edit or rewind), so those siblings and everything under them are the old
    * branch. Other siblings, such as parallel tool results, are left alone.
+   *
+   * A sibling prompt written by the other app is not an edit: Claude.app and AgentHub each
+   * continued the chat from there, one without having seen the other's turns. Those are
+   * reported as forks so the user sees the branch that is not shown.
    */
-  private abandonedRows(): Set<string> {
+  private branches(): { dead: Set<string>; forks: CrossAppFork[] } {
     const dead = new Set<string>()
+    const forks: CrossAppFork[] = []
     const current = new Set<string>()
     for (let cur = this.lastChainUuid; cur && !current.has(cur); ) {
       current.add(cur)
@@ -279,7 +317,12 @@ export class TranscriptParser {
       const row = this.chain.get(uuid)
       if (!row?.isPrompt) continue
       for (const sibling of this.childrenOf.get(row.parent ?? '') || []) {
-        if (!current.has(sibling)) stack.push(sibling)
+        if (current.has(sibling)) continue
+        stack.push(sibling)
+        const other = this.chain.get(sibling)
+        if (other?.isPrompt && row.app && other.app && other.app !== row.app) {
+          forks.push({ shownPrompt: uuid, hiddenRoot: sibling })
+        }
       }
     }
     while (stack.length > 0) {
@@ -288,7 +331,57 @@ export class TranscriptParser {
       dead.add(uuid)
       stack.push(...(this.childrenOf.get(uuid) || []))
     }
-    return dead
+    return { dead, forks }
+  }
+
+  /** A row and everything under it. */
+  private subtree(root: string): Set<string> {
+    const rows = new Set<string>()
+    const stack = [root]
+    while (stack.length > 0) {
+      const uuid = stack.pop() as string
+      if (rows.has(uuid)) continue
+      rows.add(uuid)
+      stack.push(...(this.childrenOf.get(uuid) || []))
+    }
+    return rows
+  }
+
+  /** Puts a note where each cross-app fork starts, carrying the branch that is not shown. */
+  private withForkNotes(shown: ChatTurnMessage[], forks: CrossAppFork[]): ChatTurnMessage[] {
+    const out = [...shown]
+    for (const fork of forks) {
+      const hidden = this.subtree(fork.hiddenRoot)
+      const hiddenMessages = this.messages.filter((m) => {
+        const rows = this.sourceRows.get(m)
+        return !!rows && rows.every((u) => hidden.has(u))
+      })
+      // Where Claude Code can pick that branch up again: its last user or assistant row
+      let resumeAtUuid = ''
+      for (const [uuid, row] of this.chain) {
+        if (hidden.has(uuid) && (row.type === 'user' || row.type === 'assistant')) {
+          resumeAtUuid = uuid
+        }
+      }
+      const at = out.findIndex((m) => this.sourceRows.get(m)?.includes(fork.shownPrompt))
+      if (hiddenMessages.length === 0 || !resumeAtUuid || at < 0) continue
+      const hiddenBy = this.chain.get(fork.hiddenRoot)?.app || ''
+      const shownBy = this.chain.get(fork.shownPrompt)?.app || ''
+      const turns = hiddenMessages.filter((m) => m.role === 'user').length || 1
+      out.splice(at, 0, {
+        id: `fork_${fork.hiddenRoot}`,
+        role: 'system',
+        timestamp: out[at].timestamp,
+        blocks: [
+          {
+            type: 'text',
+            text: `这里分叉了：${hiddenBy} 从这里往后聊的 ${turns} 轮不在当前这一支上，${shownBy} 接着聊的时候没看到它们。`
+          }
+        ],
+        fork: { hiddenBy, shownBy, hiddenMessages, resumeAtUuid }
+      })
+    }
+    return out
   }
 
   /**
@@ -408,6 +501,20 @@ export class TranscriptParser {
     const timestamp = obj.timestamp ? Date.parse(obj.timestamp) : Date.now()
     const uuid = String(obj.uuid || `msg_${messages.length}`)
 
+    // A message the user sent while Claude was working: Claude Code handed it over with the
+    // next tool result and recorded it as an attachment. It has no prompt row of its own, so
+    // edit, rewind and fork (which go back to a prompt row) are not offered on it: no `uuid`.
+    if (obj.type === 'attachment' && obj.attachment?.type === 'queued_command') {
+      const mode = obj.attachment.commandMode
+      if (mode && mode !== 'prompt') return
+      const sent = queuedPromptMessage(obj.attachment.prompt, uuid, timestamp)
+      if (sent) {
+        messages.push(sent)
+        this.addSource(sent, obj.uuid)
+      }
+      return
+    }
+
     if (obj.type === 'user' && obj.message) {
       const rawContent = obj.message.content
       const blocks: ChatContentBlock[] = []
@@ -514,11 +621,13 @@ export class TranscriptParser {
       if (apiMessageId && prevMsg && prevMsg.role === 'assistant' && prevMsg.id === apiMessageId) {
         prevMsg.blocks.push(...blocks)
         prevMsg.timestamp = timestamp
+        prevMsg.lastUuid = uuid
         this.addSource(prevMsg, obj.uuid)
       } else {
         const assistantMsg: ChatTurnMessage = {
           id: apiMessageId || uuid,
           uuid,
+          lastUuid: uuid,
           role: 'assistant',
           timestamp,
           model: obj.message.model !== '<synthetic>' ? obj.message.model : undefined,
@@ -540,15 +649,16 @@ export class TranscriptParser {
     for (const m of this.messages) {
       if (m.snapshot) delete m.snapshot
     }
-    // Only the branch the session continues on (see abandonedRows)
-    const dead = this.abandonedRows()
-    const messages =
+    // Only the branch the session continues on (see branches)
+    const { dead, forks } = this.branches()
+    const shown =
       dead.size === 0
         ? this.messages
         : this.messages.filter((m) => {
             const rows = this.sourceRows.get(m)
             return !rows || rows.some((u) => !dead.has(u))
           })
+    const messages = forks.length > 0 ? this.withForkNotes(shown, forks) : shown
     const snapshots =
       dead.size === 0
         ? this.snapshots

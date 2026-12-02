@@ -24,8 +24,10 @@ import { isUiPermissionMode } from '@shared/permissionMode'
 import type { AccountPoolManager } from './accountPool'
 import { readJsonWithRecovery, writeJsonAtomic } from './jsonStore'
 import type { VendorSessionStore } from './vendorSessions'
+import { ClaudeAppRecords, type ClaudeAppChatInfo } from './claudeAppRecords'
 import {
   appendTranscriptRow,
+  extractUserPrompt,
   readLastUserPrompt,
   sampleTranscriptLines,
   TranscriptParser,
@@ -99,7 +101,12 @@ interface BindingRecord {
   permissionMode?: UiPermissionMode
   /** Rules the user allowed for the whole session, passed to each of its turns. */
   allowRules?: string[]
+  /** Claude.app's record of this chat that AgentHub wrote (`local_…`), so Claude.app lists it. */
+  claudeAppRecord?: string
 }
+
+/** Claude Code's session ids; Gemini and Codex chats use other ids and Claude.app can't run them. */
+const CLAUDE_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 function savedPermissionMode(binding: BindingRecord | undefined): UiPermissionMode | undefined {
   const mode = binding?.permissionMode
@@ -177,6 +184,7 @@ export class SessionIndexService {
   private readonly projectsDir: string
   private readonly cliSessionsDir: string
   private readonly desktopSessionsRoot: string
+  private readonly claudeApp: ClaudeAppRecords
   private readonly bindingsPath: string
   private bindings: Record<string, BindingRecord> = {}
   private liveStatuses = new Map<string, SessionRunStatus>()
@@ -202,6 +210,7 @@ export class SessionIndexService {
       home,
       'Library/Application Support/Claude/claude-code-sessions'
     )
+    this.claudeApp = new ClaudeAppRecords(this.desktopSessionsRoot)
     this.bindingsPath = join(
       accountPool.getAppDataRoot(),
       'session-bindings.json'
@@ -862,6 +871,149 @@ export class SessionIndexService {
       // Ignore
     }
     return null
+  }
+
+  /**
+   * What Claude.app's record of a chat needs, from the first and last rows of its transcript.
+   * `startedInClaudeApp` tells whether its first prompt was typed there.
+   */
+  private readChatFacts(
+    sessionId: string
+  ): (ClaudeAppChatInfo & { startedInClaudeApp: boolean }) | null {
+    const jsonlPath = this.locateSessionJsonlPath(sessionId)
+    if (!jsonlPath) return null
+    let first = 0
+    let last = 0
+    let lastPromptAt: number | undefined
+    let aiTitle = ''
+    let fileTitle = ''
+    let firstPrompt = ''
+    let firstPromptFrom = ''
+    let firstPromptVersion = ''
+    let cwd = ''
+    let model = ''
+    let promptCount = 0
+    for (const line of readHeadAndTailLines(jsonlPath)) {
+      let obj: any
+      try {
+        obj = JSON.parse(line)
+      } catch {
+        continue
+      }
+      const t = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN
+      if (!Number.isNaN(t)) {
+        if (!first || t < first) first = t
+        if (t > last) last = t
+      }
+      if (obj.type === 'ai-title' && typeof obj.aiTitle === 'string') aiTitle = obj.aiTitle
+      if (obj.type === 'custom-title' && typeof obj.customTitle === 'string') fileTitle = obj.customTitle
+      if (!cwd && typeof obj.cwd === 'string') cwd = obj.cwd
+      if (obj.type === 'assistant' && typeof obj.message?.model === 'string' && !obj.message.model.startsWith('<')) {
+        model = obj.message.model
+      }
+      const prompt = extractUserPrompt(obj)
+      if (prompt) {
+        promptCount++
+        if (!Number.isNaN(t)) lastPromptAt = t
+        if (!firstPrompt) {
+          firstPrompt = prompt.text.replace(/\s+/g, ' ').trim()
+          firstPromptFrom = typeof obj.entrypoint === 'string' ? obj.entrypoint : ''
+          firstPromptVersion = typeof obj.version === 'string' ? obj.version : ''
+        }
+      }
+    }
+    const userTitle = this.bindings[sessionId]?.customTitle || fileTitle
+    const fallbackCwd = this.findSessionSummary(sessionId)?.cwd || ''
+    // Claude.app runs only the Claude Code it bundles: another version means AgentHub wrote it
+    const bundled = this.claudeApp.bundledCliVersions()
+    const startedInClaudeApp =
+      firstPromptFrom === 'claude-desktop' &&
+      (bundled.size === 0 || !firstPromptVersion || bundled.has(firstPromptVersion))
+    return {
+      cliSessionId: sessionId,
+      cwd: cwd || fallbackCwd,
+      title: (userTitle || aiTitle || firstPrompt.slice(0, 50) || 'AgentHub 对话').trim(),
+      titleFromUser: Boolean(userTitle),
+      model: model || undefined,
+      createdAt: first || Date.now(),
+      lastActivityAt: last || Date.now(),
+      lastPromptAt,
+      promptCount: Math.max(promptCount, 1),
+      startedInClaudeApp
+    }
+  }
+
+  /**
+   * Lists an AgentHub chat in Claude.app too (from Claude.app's next start): writes Claude.app's
+   * record of it when there is none, or refreshes the one AgentHub wrote earlier. Chats Claude.app
+   * made keep their own record untouched, and a record the user deleted in Claude.app stays gone.
+   */
+  public syncChatToClaudeApp(
+    sessionId: string,
+    turn: { model?: string; effort?: string; permissionMode?: UiPermissionMode } = {}
+  ): void {
+    if (!CLAUDE_SESSION_ID.test(sessionId)) return
+    try {
+      const facts = this.readChatFacts(sessionId)
+      if (!facts?.cwd) return
+      const info: ClaudeAppChatInfo = {
+        ...facts,
+        lastActivityAt: Math.max(facts.lastActivityAt, Date.now()),
+        ...(turn.model ? { model: turn.model } : {}),
+        ...(turn.effort ? { effort: turn.effort } : {}),
+        ...(turn.permissionMode ? { permissionMode: turn.permissionMode } : {})
+      }
+      const written = this.bindings[sessionId]?.claudeAppRecord
+      if (written) {
+        const file = this.claudeApp.findById(written)
+        if (file) this.claudeApp.refresh(file, info)
+        return
+      }
+      if (this.claudeApp.indexByCliSession().has(sessionId)) return
+      const localId = this.claudeApp.create(info)
+      if (localId) {
+        this.bindings[sessionId] = { ...this.bindings[sessionId], claudeAppRecord: localId }
+        this.saveBindings()
+      }
+    } catch (err) {
+      console.warn('[claude-app] could not write the chat record', err)
+    }
+  }
+
+  /** True when the user opened this chat in Claude.app at or after `since` (Claude.app records that). */
+  public claudeAppOpenedSince(sessionId: string, since: number): boolean {
+    const localId = this.findSessionSummary(sessionId)?.desktopLocalId
+    const record = localId ? this.claudeApp.findById(localId) : null
+    return Number(record?.data.lastFocusedAt) >= since
+  }
+
+  /**
+   * Once at startup: lists in Claude.app the Claude chats AgentHub ran before it wrote records.
+   * A chat that began in Claude.app and has no record there was deleted there, so it is skipped.
+   */
+  public backfillClaudeAppRecords(): number {
+    let created = 0
+    try {
+      const listed = this.claudeApp.indexByCliSession()
+      for (const [sessionId, binding] of Object.entries(this.bindings)) {
+        if (!CLAUDE_SESSION_ID.test(sessionId) || binding.claudeAppRecord || listed.has(sessionId)) {
+          continue
+        }
+        const facts = this.readChatFacts(sessionId)
+        if (!facts?.cwd || facts.startedInClaudeApp || !existsSync(facts.cwd)) continue
+        const localId = this.claudeApp.create({
+          ...facts,
+          ...(binding.permissionMode ? { permissionMode: binding.permissionMode } : {})
+        })
+        if (!localId) break
+        binding.claudeAppRecord = localId
+        created++
+      }
+    } catch (err) {
+      console.warn('[claude-app] could not list earlier chats', err)
+    }
+    if (created > 0) this.saveBindings()
+    return created
   }
 
   /** The last prompt recorded in the session's transcript (null if none or no transcript). */

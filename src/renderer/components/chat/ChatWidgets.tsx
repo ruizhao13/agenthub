@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   HelpCircle,
   Layers,
   Loader2,
@@ -25,6 +26,7 @@ import type {
   UiPermissionMode
 } from '@shared/types'
 import { describeAllowRule, PERMISSION_MODE_LABELS } from '@shared/permissionMode'
+import { copyText } from '@renderer/lib/clipboard'
 import {
   readDefaultPermissionMode,
   useWorkbenchStore
@@ -1148,11 +1150,57 @@ export const ErrorNotice: React.FC<{
   )
 }
 
+/**
+ * A code block with a copy button in its corner, as in Claude.app. The button sits outside the
+ * scrolling `<pre>`, so it stays put when a long line is scrolled sideways.
+ */
+const CodeBlock: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...props }) => {
+  const preRef = useRef<HTMLPreElement | null>(null)
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<ReturnType<typeof setTimeout>>()
+  useEffect(() => () => clearTimeout(timer.current), [])
+
+  const copy = async (): Promise<void> => {
+    const pre = preRef.current
+    const code = (pre?.querySelector('code') || pre)?.textContent || ''
+    // The block's text ends with the newline before its closing fence
+    if (!(await copyText(code.replace(/\n$/, '')))) return
+    setCopied(true)
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => setCopied(false), 1500)
+  }
+
+  const label = copied ? '已复制' : '复制代码'
+  return (
+    <div className="group/code relative">
+      <pre ref={preRef} {...props}>
+        {children}
+      </pre>
+      <button
+        type="button"
+        onClick={() => void copy()}
+        title={label}
+        aria-label={label}
+        className={`absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-md border border-claude-border bg-claude-surface/95 text-claude-muted shadow-sm transition hover:text-claude-text focus-visible:opacity-100 group-hover/code:opacity-100 ${
+          copied ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
+        {copied ? (
+          <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+        ) : (
+          <Copy className="h-3.5 w-3.5" />
+        )}
+      </button>
+    </div>
+  )
+}
+
 // Links open in the system browser (the main process also blocks in-app navigation).
 const markdownComponents: Components = {
   a: ({ node: _node, ...props }) => (
     <a {...props} target="_blank" rel="noreferrer noopener" />
-  )
+  ),
+  pre: ({ node: _node, children, ...props }) => <CodeBlock {...props}>{children}</CodeBlock>
 }
 
 export const MarkdownBlock: React.FC<{ text: string; className?: string }> = ({

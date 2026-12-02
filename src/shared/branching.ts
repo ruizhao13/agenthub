@@ -11,6 +11,12 @@ export interface BranchPoint {
   fromSessionId: string
   /** Copy the conversation into a new session and leave the original untouched. */
   fork?: boolean
+  /**
+   * Instead of going back before `beforeUserUuid` (then unused): continue right after this
+   * message, e.g. the end of a branch the chat left (after a fork between two apps), or, with
+   * `fork`, a reply the user forked from.
+   */
+  resumeAtUuid?: string
 }
 
 /** A send request that may carry a branch point (the runner reads it from the same payload). */

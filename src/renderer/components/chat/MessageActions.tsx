@@ -7,6 +7,7 @@ import React, {
 } from 'react'
 import { Check, Copy, MessageSquare, Pencil, RotateCcw, Split, Undo2 } from 'lucide-react'
 import type { ChatTurnMessage, FileSnapshotPoint } from '@shared/types'
+import { copyText } from '@renderer/lib/clipboard'
 import { formatFullDateTime, formatMessageTime } from '@renderer/lib/format'
 import { useWorkbenchStore, type WorkbenchTab } from '@renderer/store/useWorkbenchStore'
 
@@ -39,25 +40,6 @@ const MessageTime: React.FC<{ ts: number }> = ({ ts }) => {
       {formatMessageTime(ts)}
     </span>
   )
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text)
-    return true
-  } catch {
-    // The clipboard API can refuse (e.g. the window lost focus): copy via a hidden textarea
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    ta.remove()
-    return ok
-  }
 }
 
 const ACTION_BTN =
@@ -400,6 +382,57 @@ export const UserMessageActions: React.FC<{
 }
 
 /** In-place editor for a user message: sending it continues the session from just before it. */
+/**
+ * The row under a reply, as in Claude.app: a copy button for its words (as Markdown, without
+ * thinking or tool steps), fork from here, and when it was written. Always shown under the
+ * latest reply, on hover under earlier ones (the turn wraps it in `group/turn`); hidden while the
+ * reply still streams.
+ */
+export const AssistantMessageActions: React.FC<{
+  tab: WorkbenchTab
+  msgs: ChatTurnMessage[]
+  isLatest: boolean
+}> = ({ tab, msgs, isLatest }) => {
+  const forkAfterReply = useWorkbenchStore((s) => s.forkAfterReply)
+  if (msgs.length === 0 || msgs.some((m) => m.isStreaming)) return null
+  const text = msgs.map(messageText).filter(Boolean).join('\n\n')
+  const last = msgs[msgs.length - 1]
+  // A fork resumes right after the reply's last transcript row (a reply just written gets it when
+  // the turn ends); Gemini and Codex chats can't be forked this way
+  const forkable = Boolean(
+    tab.sessionId && (last.lastUuid || last.uuid) && (tab.vendor || 'claude') === 'claude'
+  )
+  if (!text && !forkable) return null
+  const busy = isBusy(tab)
+  return (
+    <div
+      className={`-mt-1 flex items-center gap-0.5 pl-3 transition-opacity duration-150 ${
+        isLatest
+          ? 'opacity-100'
+          : 'opacity-0 focus-within:opacity-100 group-hover/turn:opacity-100'
+      }`}
+    >
+      {text && <CopyButton text={text} />}
+      {forkable && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            const id = forkAfterReply(tab.id, last.id)
+            if (id) focusComposer(id)
+          }}
+          title={busy ? BUSY_TIP : '从这里分叉到新会话'}
+          aria-label="从这里分叉到新会话"
+          className={ACTION_BTN}
+        >
+          <Split className="h-3.5 w-3.5 rotate-90" />
+        </button>
+      )}
+      {Number.isFinite(last.timestamp) && <MessageTime ts={last.timestamp} />}
+    </div>
+  )
+}
+
 export const UserMessageEditor: React.FC<{
   tab: WorkbenchTab
   msg: ChatTurnMessage
@@ -497,15 +530,17 @@ export const BranchNotice: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
       role="status"
       className="mx-auto flex w-full max-w-3xl items-start gap-2 px-5 pb-2 text-xs text-claude-muted"
     >
-      {branch.fork ? (
+      {branch.fork || branch.resumeAtUuid ? (
         <Split className="mt-0.5 h-3.5 w-3.5 shrink-0 rotate-90 text-claude-accent" />
       ) : (
         <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-claude-accent" />
       )}
       <span className="min-w-0 flex-1 leading-relaxed">
         {branch.fork
-          ? `从「${branch.label}」之前分叉出来。发出第一条消息后才会建立新会话，原来的会话不受影响。`
-          : `已回到「${branch.label}」之前。发出的新消息会从这里接着聊，原来后面的内容留在旧分支里，不再显示。`}
+          ? `从「${branch.label}」${branch.resumeAtUuid ? '这条回复之后' : '之前'}分叉出来。发出第一条消息后才会建立新会话，原来的会话不受影响。`
+          : branch.resumeAtUuid
+            ? `现在显示的是「${branch.label}」。发出的新消息会接着它聊，另一支留在记录里，不再显示。`
+            : `已回到「${branch.label}」之前。发出的新消息会从这里接着聊，原来后面的内容留在旧分支里，不再显示。`}
       </span>
       <button
         type="button"

@@ -198,6 +198,7 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
   const setTabEffort = useWorkbenchStore((s) => s.setTabEffort)
   const setTabPermissionMode = useWorkbenchStore((s) => s.setTabPermissionMode)
   const removeQuoteFromTab = useWorkbenchStore((s) => s.removeQuoteFromTab)
+  const setQuoteComment = useWorkbenchStore((s) => s.setQuoteComment)
   const addImageToTab = useWorkbenchStore((s) => s.addImageToTab)
   const removeImageFromTab = useWorkbenchStore((s) => s.removeImageFromTab)
   const sendTabPrompt = useWorkbenchStore((s) => s.sendTabPrompt)
@@ -331,9 +332,8 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
     if (e.nativeEvent.isComposing) return
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      if (!isRunning) {
-        sendTabPrompt(tab.id)
-      }
+      // While Claude works this goes to the running turn instead of stopping it
+      sendTabPrompt(tab.id)
     } else if (e.key === 'Escape' && isRunning) {
       e.preventDefault()
       interruptTabRun(tab.id)
@@ -356,30 +356,41 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
             : 'border-claude-border focus-within:border-claude-borderStrong'
         }`}
       >
-        {/* Quoted snippets */}
+        {/* Quoted snippets, each with its own comment (sent right after it) */}
         {tab.quotes.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 border-b border-claude-border/70 px-3.5 py-2">
+          <div className="flex flex-col gap-1.5 border-b border-claude-border/70 px-3.5 py-2">
             {tab.quotes.map((q) => (
               <div
                 key={q.id}
-                title={q.text}
-                className="group inline-flex max-w-full items-center gap-1.5 rounded-lg border border-claude-accent/30 bg-claude-accent/[0.08] px-2.5 py-1 text-xs text-claude-text"
+                className="rounded-lg border border-claude-accent/30 bg-claude-accent/[0.08] px-2.5 py-1.5 text-xs text-claude-text"
               >
-                <Quote className="h-3 w-3 shrink-0 text-claude-accent" />
-                <span className="max-w-[160px] shrink-0 truncate font-medium">
-                  {q.sourceLabel}
-                </span>
-                <span className="max-w-[200px] truncate text-claude-muted">
-                  {q.text.replace(/\s+/g, ' ')}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => removeQuoteFromTab(tab.id, q.id)}
-                  aria-label="移除引用"
-                  className="ml-0.5 rounded p-0.5 text-claude-muted hover:bg-claude-text/10 hover:text-claude-text"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                <div className="flex items-center gap-1.5" title={q.text}>
+                  <Quote className="h-3 w-3 shrink-0 text-claude-accent" />
+                  <span className="max-w-[160px] shrink-0 truncate font-medium">
+                    {q.sourceLabel}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-claude-muted">
+                    {q.text.replace(/\s+/g, ' ')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeQuoteFromTab(tab.id, q.id)}
+                    aria-label="移除引用"
+                    className="ml-0.5 shrink-0 rounded p-0.5 text-claude-muted hover:bg-claude-text/10 hover:text-claude-text"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                <textarea
+                  data-quote-comment={q.id}
+                  rows={1}
+                  value={q.comment || ''}
+                  onChange={(e) => setQuoteComment(tab.id, q.id, e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="对这段说点什么（可选）"
+                  aria-label={`对「${q.sourceLabel}」这段的留言`}
+                  className="mt-1 block max-h-40 w-full resize-none bg-transparent pl-[18px] text-[13px] leading-relaxed text-claude-text [field-sizing:content] placeholder:text-claude-faint focus:outline-none"
+                />
               </div>
             ))}
           </div>
@@ -418,7 +429,13 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
           onChange={(e) => updateTabDraft(tab.id, e.target.value)}
           onPaste={handlePaste}
           onKeyDown={handleKeyDown}
-          placeholder={tab.sessionId ? `回复 ${vendorLabel}…` : `想让 ${vendorLabel} 做什么？`}
+          placeholder={
+            isRunning
+              ? `${vendorLabel} 还在干活，现在发的消息它下一步就能看到…`
+              : tab.sessionId
+                ? `回复 ${vendorLabel}…`
+                : `想让 ${vendorLabel} 做什么？`
+          }
           aria-label="消息"
           className="w-full resize-none bg-transparent px-4 pb-2 pt-3.5 text-[15px] leading-relaxed text-claude-text placeholder:text-claude-faint focus:outline-none"
         />
@@ -835,29 +852,32 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
             </button>
           </div>
 
-          {/* Send / stop */}
-          {isRunning ? (
-            <button
-              type="button"
-              onClick={() => interruptTabRun(tab.id)}
-              title="停止（Esc）"
-              aria-label="停止"
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-claude-text text-claude-bg transition hover:opacity-85"
-            >
-              <Square className="h-3 w-3 fill-current" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => sendTabPrompt(tab.id)}
-              disabled={!canSend}
-              title="发送（Enter）"
-              aria-label="发送"
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-claude-accent text-white shadow-sm transition hover:bg-claude-accentHover disabled:cursor-not-allowed disabled:opacity-35"
-            >
-              <ArrowUp className="h-4 w-4" />
-            </button>
-          )}
+          {/* Send / stop: while Claude works, stop stays and a typed message can still be sent */}
+          <div className="flex items-center gap-1.5">
+            {isRunning && (
+              <button
+                type="button"
+                onClick={() => interruptTabRun(tab.id)}
+                title="停止（Esc）"
+                aria-label="停止"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-claude-text text-claude-bg transition hover:opacity-85"
+              >
+                <Square className="h-3 w-3 fill-current" />
+              </button>
+            )}
+            {(!isRunning || canSend) && (
+              <button
+                type="button"
+                onClick={() => sendTabPrompt(tab.id)}
+                disabled={!canSend}
+                title={isRunning ? `发送（Enter）：${vendorLabel} 下一步就能看到，不会打断它` : '发送（Enter）'}
+                aria-label="发送"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-claude-accent text-white shadow-sm transition hover:bg-claude-accentHover disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

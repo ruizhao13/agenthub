@@ -14,6 +14,7 @@ import type {
   VendorModelOption
 } from '@shared/types'
 import { continuationPrompt, isAgentHubNote, normalizePromptText } from '@shared/relay'
+import { buildQuotedPrompt } from '@shared/quotes'
 import {
   ALL_EFFORTS,
   clampEffort,
@@ -57,15 +58,7 @@ const INTERRUPT_GRACE_MS = 3000
 const UPSERT_INTERVAL_MS = 80
 
 function buildPromptText(text: string, quotes: QuoteItem[]): string {
-  const quoteBlocks = quotes.map((q) => {
-    const attrs = [`source="${q.sourceLabel.replace(/"/g, "'")}"`, `type="${q.sourceType}"`]
-    if (q.filePath) attrs.push(`file="${q.filePath.replace(/"/g, "'")}"`)
-    if (q.lineRange) attrs.push(`lines="${q.lineRange.replace(/"/g, "'")}"`)
-    return `<quoted_context ${attrs.join(' ')}>\n${q.text}\n</quoted_context>`
-  })
-  return quoteBlocks.length === 0
-    ? text.trim()
-    : `${quoteBlocks.join('\n\n')}\n\n${text.trim()}`
+  return buildQuotedPrompt(text, quotes)
 }
 
 function titleFrom(text: string): string {

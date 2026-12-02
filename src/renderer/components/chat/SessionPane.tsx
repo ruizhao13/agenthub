@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react'
-import { FolderOpen, GitBranch, Loader2, Quote } from 'lucide-react'
+import { Clock, FolderOpen, GitBranch, Loader2, Quote } from 'lucide-react'
 import {
   AskUserQuestionCard,
   ErrorNotice,
@@ -14,7 +14,12 @@ import {
   type StepItem
 } from './ChatWidgets'
 import { JumpToBottomButton, useStickToBottom } from './StickToBottom'
-import { BranchNotice, UserMessageActions, UserMessageEditor } from './MessageActions'
+import {
+  AssistantMessageActions,
+  BranchNotice,
+  UserMessageActions,
+  UserMessageEditor
+} from './MessageActions'
 import { ComposerBox } from '@renderer/components/composer/ComposerBox'
 import {
   useWorkbenchStore,
@@ -40,6 +45,78 @@ const ConversationNote: React.FC<{ text: string }> = ({ text }) => (
     <span className="h-px flex-1 bg-claude-border" />
   </div>
 )
+
+/** One message of a branch that is not shown: its words only, tool calls summed up. */
+const HiddenBranchMessage: React.FC<{ msg: Msg }> = ({ msg }) => {
+  const text = msg.blocks
+    .map((b) => (b.type === 'text' ? b.text : ''))
+    .filter(Boolean)
+    .join('\n\n')
+  const tools = msg.blocks.filter((b) => b.type === 'tool_use').length
+  const quotes = msg.quotes?.length || 0
+  if (!text && tools === 0 && quotes === 0) return null
+  return (
+    <div className="space-y-1">
+      <div className="text-2xs font-medium text-claude-muted">
+        {msg.role === 'user' ? '你' : 'Claude'}
+        {tools > 0 && <span className="font-normal">{` · 用了 ${tools} 个工具`}</span>}
+        {quotes > 0 && <span className="font-normal">{` · 引用了 ${quotes} 段`}</span>}
+      </div>
+      {text && <MarkdownBlock text={text} className="text-[13px]" />}
+    </div>
+  )
+}
+
+/**
+ * Where Claude.app and AgentHub each continued the chat from the same point: says so, shows the
+ * branch that is not shown, and lets the next message continue that branch instead.
+ */
+const ForkNote: React.FC<{ tab: WorkbenchTab; msg: Msg; text: string }> = ({ tab, msg, text }) => {
+  const continueFromForkBranch = useWorkbenchStore((s) => s.continueFromForkBranch)
+  const [open, setOpen] = useState(false)
+  const fork = msg.fork
+  if (!fork) return null
+  const busy =
+    tab.status === 'running' ||
+    tab.status === 'waiting_permission' ||
+    tab.status === 'waiting_question'
+  return (
+    <div
+      role="note"
+      className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3.5 py-2.5 text-xs text-claude-text"
+    >
+      <div className="flex items-start gap-2">
+        <GitBranch className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span className="min-w-0 flex-1 leading-relaxed">{text}</span>
+      </div>
+      <div className="mt-1.5 flex flex-wrap gap-1 pl-5">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="rounded-md px-1.5 py-0.5 text-claude-text/80 transition hover:bg-claude-text/[0.06] hover:text-claude-text"
+        >
+          {open ? '收起' : `看看 ${fork.hiddenBy} 那一支`}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          title={busy ? 'Claude 回复完之后才能用' : `下一条消息接着 ${fork.hiddenBy} 那一支聊`}
+          onClick={() => continueFromForkBranch(tab.id, msg.id)}
+          className="rounded-md px-1.5 py-0.5 text-claude-text/80 transition hover:bg-claude-text/[0.06] hover:text-claude-text disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+        >
+          改从那一支接着聊
+        </button>
+      </div>
+      {open && (
+        <div className="mt-2 space-y-3 border-l-2 border-claude-border pl-3">
+          {fork.hiddenMessages.map((m) => (
+            <HiddenBranchMessage key={m.id} msg={m} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 
 const STARTER_PROMPTS = [
   '梳理这个项目的整体架构和各模块职责',
@@ -133,6 +210,15 @@ export const SessionPane: React.FC<{
     }
     return items
   }, [tab.messages])
+
+  // The latest reply always shows its copy row; earlier ones show it on hover
+  const latestReplyKey = useMemo(() => {
+    for (let i = renderItems.length - 1; i >= 0; i--) {
+      const item = renderItems[i]
+      if (item.kind === 'assistant') return item.key
+    }
+    return null
+  }, [renderItems])
 
   // Only the most recent failure offers retry buttons; older ones are history.
   const lastMessageId = tab.messages[tab.messages.length - 1]?.id
@@ -280,6 +366,9 @@ export const SessionPane: React.FC<{
                 const text = item.msg.blocks
                   .map((b) => (b.type === 'text' ? b.text : ''))
                   .join(' ')
+                if (item.msg.fork) {
+                  return <ForkNote key={item.msg.id} tab={tab} msg={item.msg} text={text} />
+                }
                 return <ConversationNote key={item.msg.id} text={text} />
               }
               if (item.kind === 'user') {
@@ -299,9 +388,28 @@ export const SessionPane: React.FC<{
                       data-quote-source="我的消息"
                       className={`max-w-[86%] select-text rounded-2xl bg-claude-elevated px-4 py-3 text-[15px] text-claude-text shadow-sm ring-1 ring-claude-border/60 ${
                         editingId === msg.id ? 'hidden' : ''
-                      }`}
+                      } ${msg.queued ? 'opacity-75' : ''}`}
                     >
-                      {msg.quotes && msg.quotes.length > 0 && (
+                      {msg.quotes && msg.quotes.some((q) => q.comment) ? (
+                        // Each passage with what was said about it, like Claude.app's replies
+                        <div className="mb-2 space-y-2.5">
+                          {msg.quotes.map((q) => (
+                            <div key={q.id}>
+                              <div
+                                title={q.text}
+                                className="line-clamp-3 border-l-2 border-claude-accent/50 pl-2.5 text-[13px] leading-relaxed text-claude-muted"
+                              >
+                                {q.text}
+                              </div>
+                              {q.comment && (
+                                <div className="mt-1 whitespace-pre-wrap leading-relaxed">
+                                  {q.comment}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : msg.quotes && msg.quotes.length > 0 && (
                         <div className="mb-2 flex flex-wrap gap-1.5">
                           {msg.quotes.map((q) => (
                             <div
@@ -343,6 +451,16 @@ export const SessionPane: React.FC<{
                       })}
                     </div>
 
+                    {/* Sent while Claude was working: not part of the transcript yet */}
+                    {msg.queued && (
+                      <div className="mt-1 flex items-center gap-1 text-2xs text-claude-muted">
+                        <Clock className="h-3 w-3" />
+                        {msg.queued === 'claude'
+                          ? 'Claude 下一步就能看到'
+                          : '这一轮结束后发出'}
+                      </div>
+                    )}
+
                     {/* Hover row; restoring files lives in its rewind menu */}
                     {editingId !== msg.id && (
                       <UserMessageActions
@@ -360,7 +478,7 @@ export const SessionPane: React.FC<{
               const model = item.msgs.find((m) => m.model)?.model
               const snapshots = item.msgs.filter((m) => m.snapshot)
               return (
-                <div key={item.key} className="space-y-2">
+                <div key={item.key} className="group/turn space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2 text-xs text-claude-muted">
                       <span className="h-2 w-2 shrink-0 rounded-full bg-claude-accent" />
@@ -400,6 +518,12 @@ export const SessionPane: React.FC<{
                   >
                     {renderTurnBody(item.msgs)}
                   </div>
+
+                  <AssistantMessageActions
+                    tab={tab}
+                    msgs={item.msgs}
+                    isLatest={item.key === latestReplyKey}
+                  />
                 </div>
               )
             })

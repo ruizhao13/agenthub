@@ -13,6 +13,7 @@ import type {
   PermissionDecisionInput,
   ProjectGroup,
   SaveApiEndpointAccountInput,
+  PushPromptPayload,
   SendPromptPayload,
   SendPromptResult,
   SessionDetailPayload,
@@ -117,6 +118,9 @@ export const agentHubApi = {
   // Execution & Interactive Approvals / AskUserQuestion
   sendPrompt: (payload: SendPromptPayload): Promise<SendPromptResult> =>
     ipcRenderer.invoke('runner:send-prompt', payload),
+  /** Hands a message to the tab's running turn; false if that turn is already finishing. */
+  pushPrompt: (payload: PushPromptPayload): Promise<boolean> =>
+    ipcRenderer.invoke('runner:push-prompt', payload),
   interruptTab: (tabId: string): Promise<boolean> =>
     ipcRenderer.invoke('runner:interrupt', tabId),
   resolvePermission: (decision: PermissionDecisionInput): Promise<boolean> =>

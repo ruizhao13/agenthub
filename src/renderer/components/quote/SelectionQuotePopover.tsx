@@ -131,23 +131,28 @@ export const SelectionQuotePopover: React.FC = () => {
     e.preventDefault()
     e.stopPropagation()
     const targetTabId = focusedPaneTabId || activeTabId
-    if (targetTabId) {
-      addQuoteToTab(targetTabId, {
-        sourceType: floating.sourceType,
-        sourceLabel: floating.sourceLabel,
-        filePath: floating.filePath,
-        lineRange: floating.lineRange,
-        text: floating.text
-      })
-    }
+    const quoteId = targetTabId
+      ? addQuoteToTab(targetTabId, {
+          sourceType: floating.sourceType,
+          sourceLabel: floating.sourceLabel,
+          filePath: floating.filePath,
+          lineRange: floating.lineRange,
+          text: floating.text
+        })
+      : null
     window.getSelection()?.removeAllRanges()
     setFloating(null)
 
-    // Focus target tab textarea smoothly
-    const textarea = document.querySelector<HTMLTextAreaElement>(
-      `textarea[data-composer-tab="${targetTabId}"]`
-    )
-    textarea?.focus()
+    // Straight into the new quote's comment box (it renders on the next frame), like Claude.app
+    requestAnimationFrame(() => {
+      const comment =
+        quoteId &&
+        document.querySelector<HTMLTextAreaElement>(`textarea[data-quote-comment="${quoteId}"]`)
+      const target =
+        comment ||
+        document.querySelector<HTMLTextAreaElement>(`textarea[data-composer-tab="${targetTabId}"]`)
+      target?.focus()
+    })
   }
 
   return (

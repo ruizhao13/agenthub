@@ -23,9 +23,11 @@ import type {
   AskQuestionItem,
   ChatContentBlock,
   ChatTurnMessage,
+  ImageAttachment,
   PendingAskQuestionRequest,
   PendingPermissionRequest,
   PermissionDecisionInput,
+  PushPromptPayload,
   QuoteItem,
   RateLimitAlert,
   SendPromptPayload,
@@ -46,8 +48,10 @@ import {
   normalizePromptText
 } from '@shared/relay'
 import { DEFAULT_EFFORT, isEffortLevel } from '@shared/effort'
+import { buildQuotedPrompt } from '@shared/quotes'
 import type { BranchingPromptPayload } from '@shared/branching'
 import type { AccountPoolManager } from './accountPool'
+import { claudeAppStartedAt } from './claudeAppRecords'
 import { resolveClaudeBinary } from './claudeBinary'
 import type { GitService } from './gitService'
 import { detectRateLimitText, parseResetTime } from './rateLimit'
@@ -69,6 +73,66 @@ interface ActiveRunHandle {
   expectedSdkMode: string
   /** The SDK mode Claude Code last reported (init / status). */
   actualSdkMode?: string
+  /** The turn's input: still open while it runs, so a message sent meanwhile reaches Claude. */
+  input?: PromptInput
+}
+
+/**
+ * A turn's input to Claude Code: its first message, then any the user sends while it runs. While
+ * it is open, Claude Code gives a new message to Claude with the next tool result, or runs it as
+ * the next turn right after this one. Closing it lets Claude Code finish what it already has and
+ * exit; messages pushed before the close are still delivered.
+ */
+class PromptInput {
+  private queue: SDKUserMessage[]
+  private wake: (() => void) | null = null
+  private closed = false
+
+  constructor(first: SDKUserMessage) {
+    this.queue = [first]
+  }
+
+  get isOpen(): boolean {
+    return !this.closed
+  }
+
+  push(msg: SDKUserMessage): boolean {
+    if (this.closed) return false
+    this.queue.push(msg)
+    this.wake?.()
+    return true
+  }
+
+  close(): void {
+    this.closed = true
+    this.wake?.()
+  }
+
+  async *stream(): AsyncGenerator<SDKUserMessage> {
+    for (;;) {
+      while (this.queue.length > 0) yield this.queue.shift() as SDKUserMessage
+      if (this.closed) return
+      await new Promise<void>((resolve) => (this.wake = resolve))
+      this.wake = null
+    }
+  }
+}
+
+/** A prompt as Claude Code takes it: plain text, or images followed by the text. */
+function userMessageContent(
+  text: string,
+  quotes: QuoteItem[],
+  images: ImageAttachment[]
+): SDKUserMessage['message']['content'] | null {
+  const structuredText = buildStructuredPromptText(text, quotes)
+  if (images.length === 0) return structuredText || null
+  return [
+    ...images.map((img) => ({
+      type: 'image' as const,
+      source: { type: 'base64' as const, media_type: img.mediaType, data: img.dataBase64 }
+    })),
+    ...(structuredText ? [{ type: 'text' as const, text: structuredText }] : [])
+  ]
 }
 
 /** A permission rule as Claude Code's SDK passes it (`Bash` + `npm test *`). */
@@ -115,18 +179,7 @@ interface LastPromptRecord {
 const INTERRUPT_GRACE_MS = 3000
 
 function buildStructuredPromptText(text: string, quotes: QuoteItem[]): string {
-  const quoteBlocks = quotes.map((q) => {
-    const attrs = [
-      `source="${q.sourceLabel.replace(/"/g, "'")}"`,
-      `type="${q.sourceType}"`
-    ]
-    if (q.filePath) attrs.push(`file="${q.filePath.replace(/"/g, "'")}"`)
-    if (q.lineRange) attrs.push(`lines="${q.lineRange.replace(/"/g, "'")}"`)
-    return `<quoted_context ${attrs.join(' ')}>\n${q.text}\n</quoted_context>`
-  })
-
-  if (quoteBlocks.length === 0) return text.trim()
-  return `${quoteBlocks.join('\n\n')}\n\n${text.trim()}`
+  return buildQuotedPrompt(text, quotes)
 }
 
 function mapUiModeToSdkMode(mode: UiPermissionMode): PermissionMode {
@@ -224,6 +277,8 @@ export class ClaudeSessionRunner {
   private pendingPermissions = new Map<string, PendingPermissionResolver>()
   private pendingQuestions = new Map<string, PendingQuestionResolver>()
   private lastPromptByTab = new Map<string, LastPromptRecord>()
+  /** Chats already told they are open in Claude.app, with that Claude.app run's start time. */
+  private remindedInClaudeApp = new Map<string, number>()
 
   constructor(
     private readonly accountPool: AccountPoolManager,
@@ -263,6 +318,7 @@ export class ClaudeSessionRunner {
     if (!handle) return false
     // Detach first: whatever this turn does while shutting down must not touch a newer turn.
     this.activeRuns.delete(tabId)
+    handle.input?.close()
 
     // Unblock this turn's pending approvals (a newer turn of the same tab keeps its own)
     for (const [id, p] of this.pendingPermissions.entries()) {
@@ -307,6 +363,25 @@ export class ClaudeSessionRunner {
   }
 
   /**
+   * A message sent while the tab's turn is still running, handed to that turn's Claude Code: it
+   * gives it to Claude with the next tool result, or runs it as the next turn right after, as in
+   * Claude Code itself. False when that turn is already finishing (or another one runs now): the
+   * caller then sends it as a new turn once this one is done.
+   */
+  public pushPrompt(payload: PushPromptPayload): boolean {
+    const run = this.activeRuns.get(payload.tabId)
+    if (!run?.input?.isOpen || run.runId !== payload.runId) return false
+    const content = userMessageContent(payload.text, payload.quotes, payload.images)
+    if (!content) return false
+    return run.input.push({
+      type: 'user',
+      session_id: run.sessionId,
+      parent_tool_use_id: null,
+      message: { role: 'user', content }
+    })
+  }
+
+  /**
    * Re-running a failed turn: if its prompt already reached the transcript, sending it again
    * would make Claude see the same request twice and possibly redo finished work. In that
    * case send a short "continue" note instead.
@@ -346,6 +421,15 @@ export class ClaudeSessionRunner {
     // A retry whose branched prompt is already recorded, or a fork that already has its own
     // session, simply continues: branching again would cut that turn off
     if (!branch || sentAsContinuation || (branch.fork && payload.sessionId)) return plain
+    // Continue right after one message: the end of a branch the chat left, or a reply forked
+    // into a new session (`fork`)
+    if (branch.resumeAtUuid) {
+      return {
+        resume: branch.fromSessionId,
+        resumeSessionAt: branch.resumeAtUuid,
+        forkSession: branch.fork || undefined
+      }
+    }
     const point = await this.sessionIndex.findResumePointBefore(
       branch.fromSessionId,
       branch.beforeUserUuid
@@ -454,6 +538,31 @@ export class ClaudeSessionRunner {
       kind: 'notice',
       noticeText: text
     })
+  }
+
+  /**
+   * Claude.app keeps a chat it has open in memory and won't see turns written here until it
+   * restarts; continuing there first would fork the chat. Says so once per chat and Claude.app run.
+   */
+  private remindIfOpenInClaudeApp(
+    run: ActiveRunHandle,
+    sessionId: string,
+    accountId: string,
+    accountLabel: string
+  ): void {
+    const startedAt = claudeAppStartedAt()
+    if (!startedAt) return
+    const reminded = this.remindedInClaudeApp.get(sessionId)
+    // Start times read a few seconds apart differ slightly; a real restart is far apart
+    if (reminded !== undefined && Math.abs(reminded - startedAt) < 60_000) return
+    if (!this.sessionIndex.claudeAppOpenedSince(sessionId, startedAt)) return
+    this.remindedInClaudeApp.set(sessionId, startedAt)
+    this.emitNotice(
+      run,
+      accountId,
+      accountLabel,
+      '这个对话在 Claude.app 里也开着，那边看不到这里接下来的内容。回 Claude.app 继续之前，先把它完全退出再打开，不然对话会分叉。'
+    )
   }
 
   /**
@@ -701,42 +810,18 @@ export class ClaudeSessionRunner {
     const sdkPermMode = runHandle.expectedSdkMode as PermissionMode
     // Rules the user allowed for the whole session; a fork starts with its source's
     const sessionAllowRules = this.sessionIndex.getSessionAllowRules(target.resume || '')
-    const structuredText = buildStructuredPromptText(payload.text, payload.quotes)
-
-    // Build multimodal content blocks if screenshots/images attached
-    const userContentBlocks: any[] = []
-    for (const img of payload.images) {
-      userContentBlocks.push({
-        type: 'image',
-        source: {
-          type: 'base64',
-          media_type: img.mediaType,
-          data: img.dataBase64
-        }
-      })
-    }
-    if (structuredText) {
-      userContentBlocks.push({
-        type: 'text',
-        text: structuredText
-      })
-    }
-
-    // Stream user message via AsyncIterable so SDK interactive control channel (canUseTool / hooks) stays active
-    async function* singleTurnInputStream(): AsyncGenerator<SDKUserMessage> {
-      yield {
-        type: 'user',
-        session_id: payload.sessionId || '',
-        parent_tool_use_id: null,
-        message: {
-          role: 'user',
-          content:
-            userContentBlocks.length === 1 && userContentBlocks[0].type === 'text'
-              ? structuredText
-              : userContentBlocks
-        }
+    // The input stays open while the turn runs (canUseTool and hooks need a streamed input too),
+    // so a message the user sends meanwhile reaches Claude: see pushPrompt
+    const input = new PromptInput({
+      type: 'user',
+      session_id: payload.sessionId || '',
+      parent_tool_use_id: null,
+      message: {
+        role: 'user',
+        content: userMessageContent(payload.text, payload.quotes, payload.images) ?? ''
       }
-    }
+    })
+    runHandle.input = input
 
     const canUseTool: CanUseTool = async (toolName, input, opts) => {
       const activeSid = runHandle.sessionId || payload.sessionId || ''
@@ -863,7 +948,7 @@ export class ClaudeSessionRunner {
     const { query } = await dynamicImportEsm('@anthropic-ai/claude-agent-sdk')
 
     const sdkQuery = query({
-      prompt: singleTurnInputStream(),
+      prompt: input.stream(),
       options: {
         abortController: runHandle.abortController,
         cwd,
@@ -947,6 +1032,7 @@ export class ClaudeSessionRunner {
         `「${accountLabel}」是第三方 API，用不了 Auto 的安全检查（这项检查由 Anthropic 提供），这一轮按 Ask 运行，所以会弹确认。`
       )
     }
+    if (target.resume) this.remindIfOpenInClaudeApp(runHandle, target.resume, accountId, accountLabel)
 
     // Streaming assistant turn state accumulator
     let streamingTurnId = `stream_${randomUUID()}`
@@ -1112,6 +1198,7 @@ export class ClaudeSessionRunner {
         }
       }
     } finally {
+      input.close()
       pushStreamingUpsert(true)
       // A newer turn may already own this tab (retry / relay / interrupt + resend); leave it alone
       if (this.activeRuns.get(payload.tabId) === runHandle) {
@@ -1135,6 +1222,18 @@ export class ClaudeSessionRunner {
         kind: 'turn_complete',
         status: rateLimitEmitted ? 'rate_limited' : 'idle'
       })
+
+      // List the chat in Claude.app too (it shows after Claude.app's next start)
+      const finishedSessionId = runHandle.sessionId
+      if (finishedSessionId) {
+        setImmediate(() =>
+          this.sessionIndex.syncChatToClaudeApp(finishedSessionId, {
+            model: streamingModel,
+            effort,
+            permissionMode: runHandle.uiMode
+          })
+        )
+      }
     }
   }
 
@@ -1372,6 +1471,9 @@ export class ClaudeSessionRunner {
     }
 
     if (msg.type === 'result') {
+      // The turn is done: Claude Code finishes what it already has (a message sent meanwhile
+      // runs as the next turn) and exits. A message sent after this goes out as a new turn.
+      runHandle.input?.close()
       if (msg.is_error) {
         const errCombined =
           'errors' in msg && Array.isArray(msg.errors)

@@ -1,6 +1,14 @@
 import { app, BrowserWindow, nativeTheme, shell } from 'electron'
 import { join } from 'path'
 import { registerIpcHandlers, type CoreServices } from './ipc'
+import { dropInheritedClaudeSession } from './services/inheritedEnv'
+
+// Before anything starts a process: AgentHub's turns must not run as part of the Claude session
+// that happened to open AgentHub
+const droppedEnv = dropInheritedClaudeSession()
+if (droppedEnv.length > 0) {
+  console.log(`[AgentHub] Ignoring ${droppedEnv.length} variables inherited from a Claude Code session`)
+}
 
 let services: CoreServices | null = null
 

@@ -75,6 +75,15 @@ export interface WorkbenchTab {
   lastBranchFrom?: BranchPoint | null
   /** The last mode note shown (e.g. "auto unavailable"), so it is not repeated every turn. */
   modeNotice?: string | null
+  /** The user pressed stop: messages sent meanwhile that Claude didn't get go back to the composer. */
+  stopRequested?: boolean
+}
+
+/** What a message sent while Claude was working carried, to send or restore it later. */
+interface QueuedContent {
+  text: string
+  quotes: QuoteItem[]
+  images: ImageAttachment[]
 }
 
 /** A pending "continue from just before this message", with a short label for the notice. */
@@ -166,17 +175,29 @@ interface WorkbenchState {
   /** False when the chat cannot move to that account (another vendor): nothing changed. */
   switchTabAccount: (tabId: string, accountId: string) => Promise<boolean>
 
-  addQuoteToTab: (tabId: string, quote: Omit<QuoteItem, 'id'>) => void
+  /** Adds a quote to the tab's composer; returns its id. */
+  addQuoteToTab: (tabId: string, quote: Omit<QuoteItem, 'id'>) => string
+  /** The user's comment on one quote, sent right after it. */
+  setQuoteComment: (tabId: string, quoteId: string, comment: string) => void
   removeQuoteFromTab: (tabId: string, quoteId: string) => void
   addImageToTab: (tabId: string, img: ImageAttachment) => void
   removeImageFromTab: (tabId: string, imgId: string) => void
 
-  /** Sends the composer's draft, or with `edit` an edited user message from just before it. */
+  /**
+   * Sends the composer's draft, or with `edit` an edited user message from just before it, or
+   * `content` held back earlier. While Claude is working, the draft goes to the running turn.
+   */
   sendTabPrompt: (
     tabId: string,
-    edit?: { messageId: string; text: string }
+    edit?: { messageId: string; text: string },
+    content?: QueuedContent
   ) => Promise<void>
   interruptTabRun: (tabId: string) => Promise<void>
+  /**
+   * After a turn: messages sent while it ran that are in the transcript now reached Claude; the
+   * rest go out as the next turn, or, if the turn was stopped or failed, back into the composer.
+   */
+  settleQueuedMessages: (tabId: string, ended: SessionRunStatus, stopped: boolean) => Promise<void>
   relayToNextAccountAndRetry: (
     tabId: string,
     targetAccountId: string,
@@ -196,6 +217,16 @@ interface WorkbenchState {
   cancelRewind: (tabId: string) => Promise<void>
   /** Opens a tab that continues the conversation from just before this message, as a new session; returns its id. */
   forkFromMessage: (tabId: string, messageId: string) => string | null
+  /**
+   * Opens a tab that continues the conversation from right after this reply (its last message),
+   * as a new session, like Claude.app's fork under a reply; returns its id.
+   */
+  forkAfterReply: (tabId: string, messageId: string) => string | null
+  /**
+   * At a fork between Claude.app and AgentHub (a note carrying `fork`): shows the branch that
+   * was hidden, and the next message continues that branch. Undone like a rewind.
+   */
+  continueFromForkBranch: (tabId: string, noteId: string) => void
 
   handleStreamEvent: (evt: StreamEventEnvelope) => void
   refreshGitForCwd: (cwd: string) => Promise<void>
@@ -357,6 +388,24 @@ function lastUserPromptOf(tab: WorkbenchTab): {
 }
 
 /** One short line naming a message, for notices like "已回到「…」之前". */
+/** Claude is busy with this tab: replying, or waiting for an approval or an answer. */
+function isWorking(tab: WorkbenchTab): boolean {
+  return (
+    tab.status === 'running' ||
+    tab.status === 'waiting_permission' ||
+    tab.status === 'waiting_question'
+  )
+}
+
+/** The same message: its text, or for a picture-only message, its pictures. */
+function samePrompt(a: ChatTurnMessage, b: ChatTurnMessage): boolean {
+  const pa = promptOfMessage(a)
+  const pb = promptOfMessage(b)
+  const ta = pa.text.replace(/\s+/g, ' ').trim()
+  const tb = pb.text.replace(/\s+/g, ' ').trim()
+  return ta || tb ? ta === tb : pa.images.length === pb.images.length
+}
+
 function promptPreview(text: string): string {
   const line = text.replace(/\s+/g, ' ').trim()
   return line.length > 24 ? `${line.slice(0, 24)}…` : line || '这条消息'
@@ -981,7 +1030,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         t.id === tabId ? { ...t, quotes: [...t.quotes, newQuote] } : t
       )
     }))
+    return newQuote.id
   },
+
+  setQuoteComment: (tabId, quoteId, comment) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId
+          ? { ...t, quotes: t.quotes.map((q) => (q.id === quoteId ? { ...q, comment } : q)) }
+          : t
+      )
+    })),
 
   removeQuoteFromTab: (tabId, quoteId) =>
     set((s) => ({
@@ -1008,7 +1067,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       )
     })),
 
-  sendTabPrompt: async (tabId, edit) => {
+  sendTabPrompt: async (tabId, edit, content) => {
     const state = get()
     const tab = state.tabs.find((t) => t.id === tabId)
     if (!tab) return
@@ -1016,10 +1075,61 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const edited = edit ? tab.messages.find((m) => m.id === edit.messageId) : undefined
     if (edit && (!edited?.uuid || !tab.sessionId)) return
     const original = edited ? promptOfMessage(edited) : null
-    const text = edit ? edit.text : tab.draftText
-    const quotes = original ? original.quotes : tab.quotes
-    const images = original ? original.images : tab.images
+    const text = edit ? edit.text : content ? content.text : tab.draftText
+    const quotes = original ? original.quotes : content ? content.quotes : tab.quotes
+    const images = original ? original.images : content ? content.images : tab.images
     if (!text.trim() && quotes.length === 0 && images.length === 0) {
+      return
+    }
+
+    // Claude is still working: hand the message to the running turn instead of stopping it, as
+    // Claude Code does. Claude sees it with the next tool result, or right after this reply.
+    if (!edit && !content && isWorking(tab)) {
+      const sending = get().accounts.find((a) => a.id === tab.accountId)
+      const queuedMsg: ChatTurnMessage = {
+        id: `local_user_${Date.now()}`,
+        role: 'user',
+        timestamp: Date.now(),
+        accountId: tab.accountId,
+        accountLabel: sending?.label,
+        quotes: quotes.length > 0 ? [...quotes] : undefined,
+        blocks: [
+          ...images.map((img) => ({
+            type: 'image' as const,
+            mediaType: img.mediaType,
+            data: img.dataBase64
+          })),
+          ...(text.trim() ? [{ type: 'text' as const, text: text.trim() }] : [])
+        ],
+        queued: 'claude'
+      }
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId
+            ? { ...t, messages: [...t.messages, queuedMsg], draftText: '', quotes: [], images: [] }
+            : t
+        )
+      }))
+      const accepted = await window.agentHub
+        .pushPrompt({ tabId, runId: tab.activeRunId, text, quotes, images })
+        .catch(() => false)
+      if (!accepted) {
+        // The turn was already finishing (or is not Claude's): it goes out once the turn is done
+        set((s) => ({
+          tabs: s.tabs.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.id === queuedMsg.id ? { ...m, queued: 'later' as const } : m
+                  )
+                }
+              : t
+          )
+        }))
+        const now = get().tabs.find((t) => t.id === tabId)
+        if (now && !isWorking(now)) await get().settleQueuedMessages(tabId, 'idle', false)
+      }
       return
     }
 
@@ -1036,7 +1146,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ? {
           beforeUserUuid: pending.beforeUserUuid,
           fromSessionId: pending.fromSessionId,
-          ...(pending.fork ? { fork: true } : {})
+          ...(pending.fork ? { fork: true } : {}),
+          ...(pending.resumeAtUuid ? { resumeAtUuid: pending.resumeAtUuid } : {})
         }
       : null
 
@@ -1091,7 +1202,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const cut = edited ? t.messages.findIndex((m) => m.id === edited.id) : -1
         const kept = cut >= 0 ? t.messages.slice(0, cut) : t.messages
         // Claude Code cannot resume from before the first message: that starts a new session
-        const restarts = branchFrom && !branchFrom.fork && startsConversation(kept, kept.length)
+        const restarts =
+          branchFrom &&
+          !branchFrom.fork &&
+          !branchFrom.resumeAtUuid &&
+          startsConversation(kept, kept.length)
         return {
           ...t,
           title: nextTitle,
@@ -1102,7 +1217,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               : []),
             userMsg
           ],
-          ...(edit ? {} : { draftText: '', quotes: [], images: [] }),
+          ...(edit || content ? {} : { draftText: '', quotes: [], images: [] }),
+          stopRequested: false,
           branchFrom: null,
           lastBranchFrom: branchFrom,
           status: 'running',
@@ -1138,6 +1254,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   interruptTabRun: async (tabId) => {
+    // Messages sent meanwhile must not go out on their own after a stop
+    set((s) => ({
+      tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, stopRequested: true } : t))
+    }))
     await window.agentHub.interruptTab(tabId)
     set((s) => ({
       tabs: s.tabs.map((t) =>
@@ -1147,6 +1267,60 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               status: 'idle',
               pendingPermissions: [],
               pendingQuestions: []
+            }
+          : t
+      )
+    }))
+    await get().settleQueuedMessages(tabId, 'idle', true)
+    set((s) => ({
+      tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, stopRequested: false } : t))
+    }))
+  },
+
+  settleQueuedMessages: async (tabId, ended, stopped) => {
+    const before = get().tabs.find((t) => t.id === tabId)
+    const pending = before?.messages.filter((m) => m.queued) || []
+    if (pending.length === 0) return
+    // Take them off screen first, so a second call (stop and turn end together) finds none
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId ? { ...t, messages: t.messages.filter((m) => !m.queued) } : t
+      )
+    }))
+    await get().reloadTabSessionDetail(tabId)
+    const tab = get().tabs.find((t) => t.id === tabId)
+    if (!tab) return
+    // Handed to Claude Code and now in the transcript: Claude got it
+    const reached = (q: ChatTurnMessage): boolean =>
+      q.queued === 'claude' &&
+      tab.messages.some(
+        (m) => m.role === 'user' && !m.queued && m.timestamp >= q.timestamp - 2000 && samePrompt(m, q)
+      )
+    const left = pending.filter((q) => !reached(q))
+    if (left.length === 0) return
+    const parts = left.map((m) => promptOfMessage(m))
+    const merged: QueuedContent = {
+      text: parts.map((p) => p.text).filter(Boolean).join('\n\n'),
+      quotes: parts.flatMap((p) => p.quotes),
+      images: parts.flatMap((p) => p.images)
+    }
+    if (!stopped && ended === 'idle' && !isWorking(tab) && tab.status !== 'error') {
+      await get().sendTabPrompt(tabId, undefined, merged)
+      return
+    }
+    // Stopped, failed or out of quota: back to the composer rather than sent on their own
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              draftText: [t.draftText.trim(), merged.text].filter(Boolean).join('\n\n'),
+              quotes: [...t.quotes, ...merged.quotes],
+              images: [...t.images, ...merged.images],
+              messages: [
+                ...t.messages,
+                localNote(`有 ${left.length} 条消息在 Claude 停下前没送到，已放回输入框。`)
+              ]
             }
           : t
       )
@@ -1448,7 +1622,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (finishedTab?.cwd) {
         get().refreshGitForCwd(finishedTab.cwd)
       }
-      if (finishedTab?.sessionId) {
+      if (finishedTab?.messages.some((m) => m.queued)) {
+        // Reloads the transcript itself, then sends or gives back what Claude didn't get
+        void get().settleQueuedMessages(
+          evt.tabId,
+          evt.status || 'idle',
+          Boolean(target.stopRequested)
+        )
+      } else if (finishedTab?.sessionId) {
         get().reloadTabSessionDetail(evt.tabId)
       }
       // Ended out of sight: unread until the chat is shown
@@ -1478,10 +1659,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ? {
               ...t,
               projectSlug: detail.summary.projectSlug || t.projectSlug,
-              // Keep what is on screen if the saved transcript is somehow behind it
+              // Keep what is on screen if the saved transcript is somehow behind it (a message
+              // sent mid-turn only counts once it is in the transcript)
               messages:
                 detail.messages.length >=
-                t.messages.filter((m) => !m.localOnly).length
+                t.messages.filter((m) => !m.localOnly && !m.queued).length
                   ? mergeLocalNotes(detail.messages, t.messages)
                   : t.messages,
               snapshots: detail.snapshots
@@ -1587,7 +1769,71 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       focusedPaneTabId: tab.id
     }))
     return tab.id
-  }
+  },
+
+  forkAfterReply: (tabId, messageId) => {
+    const src = get().tabs.find((t) => t.id === tabId)
+    const idx = src ? src.messages.findIndex((m) => m.id === messageId) : -1
+    const msg = src?.messages[idx]
+    // Claude Code picks the new session up right after the reply's last transcript row
+    const resumeAt = msg?.lastUuid || msg?.uuid
+    if (!src?.sessionId || !msg || msg.role !== 'assistant' || !resumeAt) return null
+    // The reply's words for the banner, without code blocks or Markdown marks
+    const replyText = msg.blocks
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .filter(Boolean)
+      .join(' ')
+      .replace(/```[\s\S]*?(```|$)/g, ' ')
+      .replace(/[#*`>_~]/g, '')
+    const tab: WorkbenchTab = {
+      ...makeDefaultTab(src.cwd, src.accountId, {
+        vendor: src.vendor,
+        model: src.model,
+        effort: src.effort,
+        permissionMode: src.permissionMode
+      }),
+      projectSlug: src.projectSlug,
+      title: `分叉 · ${src.title}`,
+      // The conversation up to and including the reply, until the new session's own transcript
+      messages: src.messages.slice(0, idx + 1).filter((m) => !m.localOnly),
+      branchFrom: {
+        beforeUserUuid: '',
+        fromSessionId: src.sessionId,
+        fork: true,
+        resumeAtUuid: resumeAt,
+        label: promptPreview(replyText) || '这条回复'
+      }
+    }
+    set((s) => ({
+      tabs: [...s.tabs, tab],
+      activeTabId: tab.id,
+      focusedPaneTabId: tab.id
+    }))
+    return tab.id
+  },
+
+  continueFromForkBranch: (tabId, noteId) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId || !t.sessionId) return t
+        const idx = t.messages.findIndex((m) => m.id === noteId)
+        const fork = idx >= 0 ? t.messages[idx].fork : undefined
+        if (!fork) return t
+        return {
+          ...t,
+          // The conversation up to the fork, then the branch that was hidden
+          messages: [...t.messages.slice(0, idx), ...fork.hiddenMessages],
+          branchFrom: {
+            beforeUserUuid: '',
+            fromSessionId: t.sessionId,
+            resumeAtUuid: fork.resumeAtUuid,
+            label: `${fork.hiddenBy} 那一支`
+          },
+          errorBanner: null,
+          rateLimitAlert: null
+        }
+      })
+    }))
 }))
 
 // A chat on screen has been seen, however it got there (sidebar, tab bar, split view,

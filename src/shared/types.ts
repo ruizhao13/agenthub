@@ -176,6 +176,8 @@ export interface QuoteItem {
   filePath?: string
   lineRange?: string
   text: string
+  /** What the user says about this passage, sent right after it. */
+  comment?: string
 }
 
 export interface ImageAttachment {
@@ -229,6 +231,8 @@ export type ChatContentBlock =
 export interface ChatTurnMessage {
   id: string
   uuid?: string
+  /** Assistant messages span several transcript rows: the last one, where a fork after it resumes. */
+  lastUuid?: string
   role: 'user' | 'assistant' | 'system'
   timestamp: number
   model?: string
@@ -242,6 +246,38 @@ export interface ChatTurnMessage {
   isRateLimit?: boolean
   /** Shown only in this window (e.g. "switched account"); never part of the saved transcript. */
   localOnly?: boolean
+  /** On a note: the chat forked here because two apps continued it from the same point. */
+  fork?: ForkInfo
+  /**
+   * Sent while Claude was working. 'claude': handed to the running turn, Claude sees it at its
+   * next step; 'later': the turn was already ending, so it goes out once the turn is done.
+   */
+  queued?: 'claude' | 'later'
+}
+
+/** A message for a turn that is still running (see the runner's pushPrompt). */
+export interface PushPromptPayload {
+  tabId: string
+  /** The turn it was sent into; a newer or finished turn does not take it. */
+  runId: string | null
+  text: string
+  quotes: QuoteItem[]
+  images: ImageAttachment[]
+}
+
+/**
+ * Claude.app and AgentHub both continued a chat from the same point (one of them hadn't seen the
+ * other's newer turns), so its transcript has two branches. The newest is shown; this is the other.
+ */
+export interface ForkInfo {
+  /** Which app wrote the branch that is not shown: 'Claude.app' or 'AgentHub'. */
+  hiddenBy: string
+  /** Which app the shown branch comes from. */
+  shownBy: string
+  /** The branch not shown, oldest first. */
+  hiddenMessages: ChatTurnMessage[]
+  /** That branch's last message, where Claude Code can pick it up again. */
+  resumeAtUuid: string
 }
 
 export interface SessionDetailPayload {
