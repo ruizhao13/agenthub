@@ -187,6 +187,23 @@ export interface ImageAttachment {
   dataBase64: string
 }
 
+/**
+ * A file or folder attached by its path on this Mac, as Claude.app does: Claude gets an
+ * `@"path"` mention that Claude Code reads itself before the turn; Gemini and Codex get the
+ * path to open. See shared/attachments.ts.
+ */
+export interface FileAttachment {
+  id: string
+  name: string
+  path: string
+  isDirectory?: boolean
+}
+
+/** One item from the attach dialog: a picture read for sending inline, or a file by its path. */
+export type PickedAttachment =
+  | { kind: 'image'; image: ImageAttachment }
+  | { kind: 'file'; file: FileAttachment }
+
 export interface SnapshotTrackedFile {
   relPath: string
   absPath: string
@@ -240,6 +257,8 @@ export interface ChatTurnMessage {
   accountLabel?: string
   blocks: ChatContentBlock[]
   quotes?: QuoteItem[]
+  /** Files and folders attached to a user message (by path). */
+  files?: FileAttachment[]
   snapshot?: FileSnapshotPoint | null
   isStreaming?: boolean
   isError?: boolean
@@ -263,6 +282,7 @@ export interface PushPromptPayload {
   text: string
   quotes: QuoteItem[]
   images: ImageAttachment[]
+  files: FileAttachment[]
 }
 
 /**
@@ -298,6 +318,7 @@ export interface SendPromptPayload {
   text: string
   quotes: QuoteItem[]
   images: ImageAttachment[]
+  files: FileAttachment[]
   useWorktree?: boolean
   worktreeName?: string
   /** Chosen by the renderer so it can ignore late events from an earlier turn of the same tab. */
@@ -307,6 +328,37 @@ export interface SendPromptPayload {
    * the runner asks Claude to continue instead of sending the same prompt twice.
    */
   retry?: { reason: RetryReason }
+  /** Sent by another chat or as AgentHub's note about one, not typed by the user. */
+  origin?: 'agent'
+}
+
+/**
+ * A chat asked, through AgentHub's chat tools, for a turn in another chat, a new chat, or another
+ * chat's mode. The window does it as if the user had, in a tab it opens in the background.
+ */
+export interface AgentRequest {
+  requestId: string
+  kind: 'message' | 'start' | 'mode'
+  /** The chat to run or change ('message', 'mode'). */
+  sessionId?: string
+  cwd: string
+  /** The message to send ('message', 'start'). */
+  text?: string
+  /** A new chat's title ('start'). */
+  title?: string
+  /** The asking chat's account: a tab opened for the request runs on it. */
+  accountId: string
+  model?: string
+  effort?: EffortLevel
+  permissionMode?: UiPermissionMode
+}
+
+export interface AgentRequestResult {
+  requestId: string
+  ok: boolean
+  error?: string
+  /** The tab that runs it. */
+  tabId?: string
 }
 
 export type RetryReason = 'rate_limit' | 'error'

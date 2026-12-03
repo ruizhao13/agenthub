@@ -21,6 +21,28 @@ export function isUiPermissionMode(value: unknown): value is UiPermissionMode {
 }
 
 /**
+ * A mode under AgentHub's names or the ones Claude Code and Claude.app use (`default`,
+ * `acceptEdits`, `bypassPermissions`…); null when it is none of them.
+ */
+export function toUiPermissionMode(value: unknown): UiPermissionMode | null {
+  switch (typeof value === 'string' ? value.trim() : '') {
+    case 'ask':
+    case 'default':
+    case 'acceptEdits':
+      return 'ask'
+    case 'auto':
+      return 'auto'
+    case 'plan':
+      return 'plan'
+    case 'bypass':
+    case 'bypassPermissions':
+      return 'bypass'
+    default:
+      return null
+  }
+}
+
+/**
  * Plan is chosen for one task at a time, so it never becomes the mode new sessions start in.
  */
 export function canBeDefaultMode(mode: UiPermissionMode): boolean {

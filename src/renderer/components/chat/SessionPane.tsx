@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react'
-import { Clock, FolderOpen, GitBranch, Loader2, Quote } from 'lucide-react'
+import { Clock, FileText, Folder, FolderOpen, GitBranch, Loader2, Quote } from 'lucide-react'
 import {
   AskUserQuestionCard,
   ErrorNotice,
@@ -25,7 +25,7 @@ import {
   useWorkbenchStore,
   type WorkbenchTab
 } from '@renderer/store/useWorkbenchStore'
-import { modelDisplayName } from '@renderer/lib/format'
+import { fileKindLabel, modelDisplayName } from '@renderer/lib/format'
 import { VENDOR_LABEL, vendorModelLabel } from '@shared/vendors'
 
 type Msg = WorkbenchTab['messages'][number]
@@ -422,6 +422,31 @@ export const SessionPane: React.FC<{
                                 {q.sourceLabel}
                               </span>
                             </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Files sent by path; a click shows one in Finder */}
+                      {msg.files && msg.files.length > 0 && (
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {msg.files.map((f) => (
+                            <button
+                              key={f.id}
+                              type="button"
+                              onClick={() => void window.agentHub.showInFolder(f.path)}
+                              title={`${f.path}\n点按在访达中显示`}
+                              className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg bg-claude-surface/90 px-2 py-1 text-xs text-claude-text ring-1 ring-claude-border transition hover:ring-claude-borderStrong"
+                            >
+                              {f.isDirectory ? (
+                                <Folder className="h-3.5 w-3.5 shrink-0 text-claude-muted" />
+                              ) : (
+                                <FileText className="h-3.5 w-3.5 shrink-0 text-claude-muted" />
+                              )}
+                              <span className="truncate">{f.name}</span>
+                              <span className="shrink-0 text-2xs text-claude-muted">
+                                {fileKindLabel(f)}
+                              </span>
+                            </button>
                           ))}
                         </div>
                       )}

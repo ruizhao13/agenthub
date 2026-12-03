@@ -20,7 +20,7 @@ import type {
   SessionSummary,
   UiPermissionMode
 } from '@shared/types'
-import { isUiPermissionMode } from '@shared/permissionMode'
+import { isUiPermissionMode, toUiPermissionMode } from '@shared/permissionMode'
 import type { AccountPoolManager } from './accountPool'
 import { readJsonWithRecovery, writeJsonAtomic } from './jsonStore'
 import type { VendorSessionStore } from './vendorSessions'
@@ -65,6 +65,8 @@ interface DesktopLocalSessionMeta {
   updatedAt?: number
   model?: string
   isArchived?: boolean
+  /** The mode the chat runs in there, for a chat AgentHub has not run yet. */
+  permissionMode?: UiPermissionMode
   /** Used to pick the newest copy when the same session exists in several account folders. */
   fileMtimeMs: number
 }
@@ -83,8 +85,19 @@ function readArchivedIndex(orgDir: string): Set<string> {
   }
 }
 
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // Exists, but belongs to someone else
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
 interface CliPidSessionMeta {
   sessionId: string
+  pid?: number
   cwd?: string
   name?: string
   formerNames?: Array<{ name: string }>
@@ -196,6 +209,8 @@ export class SessionIndexService {
     { size: number; mtimeMs: number; sample: TranscriptSample }
   >()
   private transcriptCache = new Map<string, TranscriptCacheEntry>()
+  /** Chats a Claude Code process is working in, read at most every 2 s. */
+  private busyCliSessions: { at: number; ids: Set<string> } | null = null
   private transcriptJobs = new Map<string, Promise<unknown>>()
   /** Gemini and Codex chats, which AgentHub records itself (no Claude transcript). */
   private vendorSessions: VendorSessionStore | null = null
@@ -560,6 +575,7 @@ export class SessionIndexService {
                       : undefined,
                   model:
                     typeof parsed.model === 'string' ? parsed.model : undefined,
+                  permissionMode: toUiPermissionMode(parsed.permissionMode) || undefined,
                   isArchived:
                     Boolean(parsed.isArchived) || archivedIds.has(desktopLocalId)
                 })
@@ -732,7 +748,8 @@ export class SessionIndexService {
             boundAccountId: boundAccount?.id || null,
             boundAccountLabel: boundAccount?.label || null,
             boundAccountColor: boundAccount?.color || null,
-            permissionMode: savedPermissionMode(binding),
+            // The mode it last ran in here, else the one Claude.app has for it
+            permissionMode: savedPermissionMode(binding) || desktopMeta?.permissionMode,
             status: this.liveStatuses.get(sessionId) || 'idle',
             snapshotCount: this.countSessionSnapshotFiles(sessionId)
           }
@@ -770,7 +787,7 @@ export class SessionIndexService {
         boundAccountId: boundAccount?.id || null,
         boundAccountLabel: boundAccount?.label || null,
         boundAccountColor: boundAccount?.color || null,
-        permissionMode: savedPermissionMode(binding),
+        permissionMode: savedPermissionMode(binding) || desktopMeta.permissionMode,
         status: this.liveStatuses.get(cliSessionId) || 'idle',
         snapshotCount: this.countSessionSnapshotFiles(cliSessionId)
       }
@@ -848,6 +865,30 @@ export class SessionIndexService {
       if (hit) return hit
     }
     return null
+  }
+
+  /** Where the chat's transcript is, or null. */
+  public transcriptPath(sessionId: string): string | null {
+    return this.locateSessionJsonlPath(sessionId)
+  }
+
+  /**
+   * True when a Claude Code process outside AgentHub (Claude.app's, or one in a terminal) is
+   * working in this chat right now, per Claude Code's own list of running sessions. Callers rule
+   * out AgentHub's own turns first: they register there too.
+   */
+  public runningOutsideAgentHub(sessionId: string): boolean {
+    const now = Date.now()
+    if (!this.busyCliSessions || now - this.busyCliSessions.at > 2_000) {
+      const ids = new Set<string>()
+      for (const [sid, meta] of this.loadCliPidSessions()) {
+        if (meta.status !== 'busy') continue
+        if (typeof meta.pid === 'number' && !processAlive(meta.pid)) continue
+        ids.add(sid)
+      }
+      this.busyCliSessions = { at: now, ids }
+    }
+    return this.busyCliSessions.ids.has(sessionId)
   }
 
   private locateSessionJsonlPath(sessionId: string): string | null {

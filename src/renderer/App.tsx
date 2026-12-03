@@ -58,6 +58,10 @@ export const App: React.FC = () => {
     const unsubStream = window.agentHub.onStreamEvent((evt) => {
       useWorkbenchStore.getState().handleStreamEvent(evt)
     })
+    // Another chat asked for a turn here, a new chat, or a mode change (AgentHub's chat tools)
+    const unsubAgent = window.agentHub.onAgentRequest((req) => {
+      void useWorkbenchStore.getState().handleAgentRequest(req)
+    })
     const unsubAccounts = window.agentHub.onAccountsUpdated((list) => {
       useWorkbenchStore.getState().setAccounts(list)
     })
@@ -73,6 +77,7 @@ export const App: React.FC = () => {
 
     return () => {
       unsubStream()
+      unsubAgent()
       unsubAccounts()
       unsubSessions()
       unsubTeams()

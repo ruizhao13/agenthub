@@ -447,7 +447,9 @@ export const UserMessageEditor: React.FC<{
     .slice(0, Math.max(0, idx))
     .some((m) => m.role === 'user' || m.role === 'assistant')
   const carriesExtras =
-    msg.blocks.some((b) => b.type === 'image') || (msg.quotes?.length ?? 0) > 0
+    msg.blocks.some((b) => b.type === 'image') ||
+    (msg.quotes?.length ?? 0) > 0 ||
+    (msg.files?.length ?? 0) > 0
 
   const fit = (el: HTMLTextAreaElement): void => {
     el.style.height = 'auto'
@@ -496,7 +498,7 @@ export const UserMessageEditor: React.FC<{
           {first
             ? '这是第一条消息：发送后会开一个新会话，原来的会话保留'
             : '从这条消息起重新回答，原来后面的内容留在旧分支里'}
-          {carriesExtras ? '；原来的图片和引用会一起发送' : ''}
+          {carriesExtras ? '；原来的附件和引用会一起发送' : ''}
         </span>
         <button
           type="button"

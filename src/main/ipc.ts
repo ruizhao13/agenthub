@@ -1,8 +1,9 @@
-import { BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import { homedir } from 'os'
 import { join } from 'path'
 import type {
   AccountProfile,
+  AgentRequestResult,
   AskQuestionAnswerInput,
   CreateSubscriptionAccountInput,
   EnvironmentOverview,
@@ -17,6 +18,12 @@ import type {
 } from '@shared/types'
 import { AccountPoolManager } from './services/accountPool'
 import { AgentTeamsWatcher } from './services/agentTeams'
+import { ChatTools } from './services/chatTools'
+import {
+  describeAttachmentPaths,
+  pickedAttachments,
+  savePastedFile
+} from './services/attachments'
 import { resolveClaudeBinary } from './services/claudeBinary'
 import { CodexQuotaService } from './services/codexQuota'
 import { DesktopBridgeService } from './services/desktopBridgeService'
@@ -50,6 +57,14 @@ function broadcast(channel: string, payload: unknown): void {
   }
 }
 
+/** Sends to one window only, since a request must be carried out once; false when none is open. */
+function sendToWindow(channel: string, payload: unknown): boolean {
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+  if (!win) return false
+  win.webContents.send(channel, payload)
+  return true
+}
+
 export interface CoreServices {
   accountPool: AccountPoolManager
   sessionIndex: SessionIndexService
@@ -79,6 +94,16 @@ export function registerIpcHandlers(): CoreServices {
     () => broadcast('accounts:updated', accountPool.listAccounts()),
     () => broadcast('sessions:updated', sessionIndex.listProjectGroups())
   )
+
+  // Claude chats that open, message and read other chats: the turns they ask for run in the
+  // window, in tabs it opens in the background
+  const chatTools = new ChatTools(
+    sessionIndex,
+    (req) => sendToWindow('agent:request', req),
+    () => broadcast('sessions:updated', sessionIndex.listProjectGroups())
+  )
+  chatTools.attachRunner(runner)
+  runner.setChatTools(chatTools)
 
   // Gemini (agy) and Codex: their own accounts, chat records and runner
   const vendorAccounts = new VendorAccountsManager(accountPool.getAppDataRoot(), () =>
@@ -165,6 +190,32 @@ export function registerIpcHandlers(): CoreServices {
     await shell.openPath(targetPath)
     return true
   })
+
+  ipcMain.handle('shell:show-in-folder', (_e, targetPath: string) => {
+    if (typeof targetPath === 'string' && targetPath) shell.showItemInFolder(targetPath)
+    return true
+  })
+
+  // Attachments go by their path on this Mac, as in Claude.app; pasted data is saved first
+  ipcMain.handle('attachments:pick', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const options: OpenDialogOptions = {
+      title: '添加文件或文件夹',
+      buttonLabel: '添加',
+      properties: ['openFile', 'openDirectory', 'multiSelections']
+    }
+    const result = win
+      ? await dialog.showOpenDialog(win, options)
+      : await dialog.showOpenDialog(options)
+    if (result.canceled) return []
+    return pickedAttachments(result.filePaths)
+  })
+
+  ipcMain.handle('attachments:describe', (_e, paths: unknown) => describeAttachmentPaths(paths))
+
+  ipcMain.handle('attachments:save-pasted', (_e, data: unknown, mimeType: unknown, name: unknown) =>
+    savePastedFile(data, mimeType, name)
+  )
 
   // Account Pool Management
   ipcMain.handle('accounts:list', () => withVendorAccounts(accountPool.listAccounts()))
@@ -289,6 +340,9 @@ export function registerIpcHandlers(): CoreServices {
 
   // A message sent while the tab's Claude turn is still running (Gemini/Codex turns don't take one)
   ipcMain.handle('runner:push-prompt', (_e, payload: PushPromptPayload) => runner.pushPrompt(payload))
+
+  // The window carried out (or couldn't) what a chat asked for through the chat tools
+  ipcMain.handle('agent:answer', (_e, result: AgentRequestResult) => chatTools.answer(result))
 
   ipcMain.handle('runner:interrupt', async (_e, tabId: string) => {
     const stoppedVendor = await vendorRunner.interruptTab(tabId)

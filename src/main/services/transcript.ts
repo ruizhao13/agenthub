@@ -3,12 +3,14 @@ import { basename, join, resolve } from 'path'
 import type {
   ChatContentBlock,
   ChatTurnMessage,
+  FileAttachment,
   FileSnapshotPoint,
   QuoteItem,
   SnapshotTrackedFile
 } from '@shared/types'
 import { agentHubNoteLabel, isAgentHubNote } from '@shared/relay'
 import { parseQuotedPrompt } from '@shared/quotes'
+import { splitFileMentions } from '@shared/attachments'
 
 type ToolUseBlock = Extract<ChatContentBlock, { type: 'tool_use' }>
 
@@ -21,9 +23,16 @@ export function parseQuotedContextFromUserText(rawText: string): {
 }
 
 export interface UserPromptInfo {
-  /** Prompt text with quoted context removed. */
+  /** Prompt text with attached files' mentions and quoted context removed. */
   text: string
   imageCount: number
+  fileCount: number
+}
+
+/** A recorded prompt's text without its file mentions and quotes, and how many files it named. */
+function promptTextOf(raw: string): { text: string; fileCount: number } {
+  const { files, text } = splitFileMentions(raw)
+  return { text: parseQuotedContextFromUserText(text).cleanText, fileCount: files.length }
 }
 
 // User rows that Claude Code writes on its own: slash commands, reminders, background task
@@ -55,7 +64,7 @@ export function extractUserPrompt(obj: any): UserPromptInfo | null {
   const content = obj.message.content
   if (typeof content === 'string') {
     if (isNonPromptText(content)) return null
-    return { text: parseQuotedContextFromUserText(content).cleanText, imageCount: 0 }
+    return { ...promptTextOf(content), imageCount: 0 }
   }
   if (!Array.isArray(content)) return null
 
@@ -70,7 +79,7 @@ export function extractUserPrompt(obj: any): UserPromptInfo | null {
   }
   const joined = texts.join('\n')
   if (!joined.trim() && imageCount === 0) return null
-  return { text: parseQuotedContextFromUserText(joined).cleanText, imageCount }
+  return { ...promptTextOf(joined), imageCount }
 }
 
 /**
@@ -154,9 +163,12 @@ function queuedPromptMessage(
 ): ChatTurnMessage | null {
   const blocks: ChatContentBlock[] = []
   const quotes: QuoteItem[] = []
+  const files: FileAttachment[] = []
   const addText = (raw: string): void => {
     if (isNonPromptText(raw) || raw.startsWith('<command-message>')) return
-    const parsed = parseQuotedContextFromUserText(raw)
+    const mentioned = splitFileMentions(raw)
+    files.push(...mentioned.files)
+    const parsed = parseQuotedContextFromUserText(mentioned.text)
     quotes.push(...parsed.quotes)
     if (parsed.cleanText) blocks.push({ type: 'text', text: parsed.cleanText })
   }
@@ -175,13 +187,14 @@ function queuedPromptMessage(
       }
     }
   }
-  if (blocks.length === 0 && quotes.length === 0) return null
+  if (blocks.length === 0 && quotes.length === 0 && files.length === 0) return null
   return {
     id,
     role: 'user',
     timestamp,
     blocks,
-    quotes: quotes.length > 0 ? quotes : undefined
+    quotes: quotes.length > 0 ? quotes : undefined,
+    files: files.length > 0 ? files.map((f, i) => ({ ...f, id: `restored_file_${i}` })) : undefined
   }
 }
 
@@ -519,6 +532,13 @@ export class TranscriptParser {
       const rawContent = obj.message.content
       const blocks: ChatContentBlock[] = []
       let parsedQuotes: QuoteItem[] = []
+      // Files attached by path: the `@"…"` mentions in front of the prompt (AgentHub and Claude.app)
+      const files: FileAttachment[] = []
+      const peelFiles = (raw: string): string => {
+        const mentioned = splitFileMentions(raw)
+        files.push(...mentioned.files)
+        return mentioned.text
+      }
 
       if (typeof rawContent === 'string') {
         if (rawContent.startsWith('<local-command-')) return
@@ -535,7 +555,7 @@ export class TranscriptParser {
           this.addSource(note, obj.uuid)
           return
         }
-        const { cleanText, quotes } = parseQuotedContextFromUserText(rawContent)
+        const { cleanText, quotes } = parseQuotedContextFromUserText(peelFiles(rawContent))
         parsedQuotes = quotes
         if (cleanText) blocks.push({ type: 'text', text: cleanText })
       } else if (Array.isArray(rawContent)) {
@@ -556,7 +576,7 @@ export class TranscriptParser {
               continue
             }
             onlyToolResults = false
-            const { cleanText, quotes } = parseQuotedContextFromUserText(part.text)
+            const { cleanText, quotes } = parseQuotedContextFromUserText(peelFiles(part.text))
             if (quotes.length > 0) parsedQuotes.push(...quotes)
             if (cleanText) blocks.push({ type: 'text', text: cleanText })
           } else if (
@@ -572,17 +592,20 @@ export class TranscriptParser {
             })
           }
         }
-        if (onlyToolResults && blocks.length === 0 && parsedQuotes.length === 0) return
+        if (onlyToolResults && blocks.length === 0 && parsedQuotes.length === 0 && files.length === 0) {
+          return
+        }
       }
 
-      if (blocks.length > 0 || parsedQuotes.length > 0) {
+      if (blocks.length > 0 || parsedQuotes.length > 0 || files.length > 0) {
         const userMsg: ChatTurnMessage = {
           id: uuid,
           uuid,
           role: 'user',
           timestamp,
           blocks,
-          quotes: parsedQuotes.length > 0 ? parsedQuotes : undefined
+          quotes: parsedQuotes.length > 0 ? parsedQuotes : undefined,
+          files: files.length > 0 ? files.map((f, i) => ({ ...f, id: `restored_file_${i}` })) : undefined
         }
         messages.push(userMsg)
         this.addSource(userMsg, obj.uuid)
@@ -749,7 +772,9 @@ export function sampleTranscriptLines(lines: string[]): TranscriptSample {
       // Skips compaction summaries, slash commands, reminders and sub-agent prompts
       const prompt = extractUserPrompt(obj)
       if (prompt) {
-        sample.firstUserPrompt = prompt.text || (prompt.imageCount > 0 ? '[图片会话]' : '')
+        sample.firstUserPrompt =
+          prompt.text ||
+          (prompt.imageCount > 0 ? '[图片会话]' : prompt.fileCount > 0 ? '[附件会话]' : '')
       }
     }
   }

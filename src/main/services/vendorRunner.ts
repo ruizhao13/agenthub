@@ -15,6 +15,7 @@ import type {
 } from '@shared/types'
 import { continuationPrompt, isAgentHubNote, normalizePromptText } from '@shared/relay'
 import { buildQuotedPrompt } from '@shared/quotes'
+import { filePathsNote } from '@shared/attachments'
 import {
   ALL_EFFORTS,
   clampEffort,
@@ -228,11 +229,13 @@ export class VendorSessionRunner {
     return (
       isAgentHubNote(text) ||
       (normalizePromptText(text) === normalizePromptText(payload.text) &&
-        images === payload.images.length)
+        images === payload.images.length &&
+        (lastUser.files?.length ?? 0) === payload.files.length)
     )
   }
 
-  async sendPrompt(requested: SendPromptPayload): Promise<SendPromptResult> {
+  async sendPrompt(received: SendPromptPayload): Promise<SendPromptResult> {
+    const requested: SendPromptPayload = { ...received, files: received.files || [] }
     if (this.active.has(requested.tabId)) await this.interruptTab(requested.tabId)
     const runId = requested.runId || randomUUID()
 
@@ -274,7 +277,13 @@ export class VendorSessionRunner {
 
     const sentAsContinuation = this.shouldContinueInsteadOfResend(requested, record)
     const payload: SendPromptPayload = sentAsContinuation
-      ? { ...requested, text: continuationPrompt(requested.retry!.reason), quotes: [], images: [] }
+      ? {
+          ...requested,
+          text: continuationPrompt(requested.retry!.reason),
+          quotes: [],
+          images: [],
+          files: []
+        }
       : requested
 
     const now = Date.now()
@@ -289,7 +298,12 @@ export class VendorSessionRunner {
         vendor,
         nativeId: null,
         cwd,
-        title: titleFrom(payload.text) === '新对话' && payload.images.length ? '图片' : titleFrom(payload.text),
+        title:
+          titleFrom(payload.text) !== '新对话'
+            ? titleFrom(payload.text)
+            : payload.images.length
+              ? '图片'
+              : payload.files[0]?.name || '新对话',
         model: payload.model,
         accountId: account.id,
         createdAt: now,
@@ -320,6 +334,7 @@ export class VendorSessionRunner {
             accountId: account.id,
             accountLabel: account.label,
             quotes: payload.quotes.length > 0 ? payload.quotes : undefined,
+            files: payload.files.length > 0 ? payload.files : undefined,
             blocks: [
               ...payload.images.map((img) => ({
                 type: 'image' as const,
@@ -498,6 +513,8 @@ export class VendorSessionRunner {
       // agy has no image option in print mode: point it at the files instead
       prompt += `\n\n（附带了 ${imagePaths.length} 张图片，请打开查看：\n${imagePaths.join('\n')}）`
     }
+    // Neither CLI takes other files: the agent opens them by path with its own tools
+    if (payload.files.length > 0) prompt += `\n\n${filePathsNote(payload.files)}`
 
     const { args, model } = this.buildArgs(
       vendor,

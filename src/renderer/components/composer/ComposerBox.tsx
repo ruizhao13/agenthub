@@ -3,8 +3,10 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  FileText,
+  Folder,
   Gauge,
-  ImagePlus,
+  Paperclip,
   Plus,
   Quote,
   Shield,
@@ -22,6 +24,11 @@ import type {
 } from '@shared/types'
 import { DEFAULT_EFFORT } from '@shared/effort'
 import { PERMISSION_MODE_LABELS } from '@shared/permissionMode'
+import {
+  INLINE_IMAGE_TYPES,
+  MAX_INLINE_IMAGE_BYTES,
+  MAX_SAVED_FILE_BYTES
+} from '@shared/attachments'
 import {
   ALL_VENDORS,
   clampEffort,
@@ -46,7 +53,7 @@ import {
   useWorkbenchStore,
   type WorkbenchTab
 } from '@renderer/store/useWorkbenchStore'
-import { modelDisplayName, quotaSummary } from '@renderer/lib/format'
+import { fileKindLabel, modelDisplayName, quotaSummary } from '@renderer/lib/format'
 import { quotaTone } from '@renderer/components/accounts/QuotaPanels'
 
 const MODEL_OPTIONS = [
@@ -158,9 +165,10 @@ function accountSubtitle(a: AccountProfile): string {
   return a.loggedIn ? '已登录' : '未登录，去账号管理登录'
 }
 
+/** A picture Claude takes inline (PNG, JPEG, GIF, WebP), read for sending; null for anything else. */
 function readFileAsImageAttachment(file: File): Promise<ImageAttachment | null> {
   return new Promise((resolve) => {
-    if (!file.type.startsWith('image/')) {
+    if (!INLINE_IMAGE_TYPES.includes(file.type as ImageAttachment['mediaType'])) {
       resolve(null)
       return
     }
@@ -175,7 +183,7 @@ function readFileAsImageAttachment(file: File): Promise<ImageAttachment | null> 
       resolve({
         id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         name: file.name || 'clipboard.png',
-        mediaType: (file.type as ImageAttachment['mediaType']) || 'image/png',
+        mediaType: file.type as ImageAttachment['mediaType'],
         dataBase64: result.slice(comma + 1)
       })
     }
@@ -201,6 +209,8 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
   const setQuoteComment = useWorkbenchStore((s) => s.setQuoteComment)
   const addImageToTab = useWorkbenchStore((s) => s.addImageToTab)
   const removeImageFromTab = useWorkbenchStore((s) => s.removeImageFromTab)
+  const addFilesToTab = useWorkbenchStore((s) => s.addFilesToTab)
+  const removeFileFromTab = useWorkbenchStore((s) => s.removeFileFromTab)
   const sendTabPrompt = useWorkbenchStore((s) => s.sendTabPrompt)
   const interruptTabRun = useWorkbenchStore((s) => s.interruptTabRun)
   const setAccountModalOpen = useWorkbenchStore((s) => s.setAccountModalOpen)
@@ -212,8 +222,21 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
     'account' | 'model' | 'effort' | 'permission' | null
   >(null)
   const [isDragOver, setIsDragOver] = useState(false)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [attachNotice, setAttachNotice] = useState<string | null>(null)
+  const attachNoticeTimer = useRef<number | null>(null)
   const controlsRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(
+    () => () => {
+      if (attachNoticeTimer.current) window.clearTimeout(attachNoticeTimer.current)
+    },
+    []
+  )
+  const showAttachNotice = (text: string): void => {
+    setAttachNotice(text)
+    if (attachNoticeTimer.current) window.clearTimeout(attachNoticeTimer.current)
+    attachNoticeTimer.current = window.setTimeout(() => setAttachNotice(null), 6000)
+  }
 
   // Close an open menu when clicking anywhere else or pressing Escape.
   useEffect(() => {
@@ -295,35 +318,79 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
   const canSend =
     tab.draftText.trim().length > 0 ||
     tab.quotes.length > 0 ||
-    tab.images.length > 0
+    tab.images.length > 0 ||
+    tab.files.length > 0
+
+  /**
+   * Dropped or pasted files, taken as Claude.app takes them: PNG/JPEG/GIF/WebP pictures inline,
+   * any other file or folder by its path. Data with no file of its own (e.g. dragged from a web
+   * page) is saved first and then attached by that path.
+   */
+  const attachFiles = async (list: File[]): Promise<void> => {
+    const byPath: string[] = []
+    for (const file of list) {
+      const path = window.agentHub.getPathForFile(file)
+      // Past 50 MB a picture on disk goes by its path, like any other file
+      if (!path || file.size <= MAX_INLINE_IMAGE_BYTES) {
+        const img = await readFileAsImageAttachment(file)
+        if (img) {
+          addImageToTab(tab.id, img)
+          continue
+        }
+      }
+      if (path) {
+        byPath.push(path)
+        continue
+      }
+      const label = file.name || '粘贴的内容'
+      if (file.size > MAX_SAVED_FILE_BYTES) {
+        showAttachNotice(`「${label}」超过 50 MB，没有附上`)
+        continue
+      }
+      let data: Uint8Array
+      try {
+        data = new Uint8Array(await file.arrayBuffer())
+      } catch {
+        showAttachNotice(`读不到「${label}」，没有附上`)
+        continue
+      }
+      const saved = await window.agentHub.savePastedFile(data, file.type, file.name)
+      if (saved.file) addFilesToTab(tab.id, [saved.file])
+      else showAttachNotice(saved.error || `「${label}」没能附上`)
+    }
+    if (byPath.length > 0) {
+      const found = await window.agentHub.describePaths(byPath)
+      if (found.length > 0) addFilesToTab(tab.id, found)
+      if (found.length < byPath.length) showAttachNotice('有的文件已经不在原处，没有附上')
+    }
+  }
+
+  const pickAttachments = async (): Promise<void> => {
+    const picked = await window.agentHub.pickAttachments().catch(() => [])
+    for (const p of picked) if (p.kind === 'image') addImageToTab(tab.id, p.image)
+    const files = picked.flatMap((p) => (p.kind === 'file' ? [p.file] : []))
+    if (files.length > 0) addFilesToTab(tab.id, files)
+  }
 
   const handlePaste = async (
     e: React.ClipboardEvent<HTMLTextAreaElement>
   ): Promise<void> => {
-    const items = Array.from(e.clipboardData.items || [])
-    const imgItems = items.filter((item) => item.type.startsWith('image/'))
-    if (imgItems.length === 0) return
-
+    // Copied files (Finder) or pictures (screenshots); plain text pastes as usual
+    const files = Array.from(e.clipboardData.files || [])
+    if (files.length === 0) return
     e.preventDefault()
-    for (const item of imgItems) {
-      const file = item.getAsFile()
-      if (file) {
-        const att = await readFileAsImageAttachment(file)
-        if (att) addImageToTab(tab.id, att)
-      }
-    }
+    await attachFiles(files)
   }
 
   const handleDrop = async (
     e: React.DragEvent<HTMLDivElement>
   ): Promise<void> => {
-    e.preventDefault()
     setIsDragOver(false)
     const files = Array.from(e.dataTransfer.files || [])
-    for (const file of files) {
-      const att = await readFileAsImageAttachment(file)
-      if (att) addImageToTab(tab.id, att)
-    }
+    // Dragged text still lands in the message
+    if (files.length === 0) return
+    e.preventDefault()
+    await attachFiles(files)
   }
 
   const handleKeyDown = (
@@ -396,9 +463,9 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
           </div>
         )}
 
-        {/* Attached images */}
-        {tab.images.length > 0 && (
-          <div className="flex flex-wrap gap-2 border-b border-claude-border/70 px-3.5 py-2.5">
+        {/* Attachments: pictures go inline, files and folders by their path */}
+        {(tab.images.length > 0 || tab.files.length > 0 || attachNotice) && (
+          <div className="flex flex-wrap items-center gap-2 border-b border-claude-border/70 px-3.5 py-2.5">
             {tab.images.map((img) => (
               <div
                 key={img.id}
@@ -419,6 +486,34 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
                 </button>
               </div>
             ))}
+            {tab.files.map((f) => (
+              <div
+                key={f.id}
+                title={f.path}
+                className="group relative flex h-14 max-w-[240px] items-center gap-2.5 rounded-lg border border-claude-border bg-claude-elevated py-2 pl-2 pr-7"
+              >
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-claude-surface text-claude-muted ring-1 ring-claude-border">
+                  {f.isDirectory ? <Folder className="h-4 w-4" /> : <FileText className="h-4 w-4" />}
+                </div>
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-medium text-claude-text">{f.name}</div>
+                  <div className="truncate text-2xs text-claude-muted">{fileKindLabel(f)}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => removeFileFromTab(tab.id, f.id)}
+                  aria-label={`移除「${f.name}」`}
+                  className="absolute right-1 top-1 rounded-full bg-black/70 p-0.5 text-white opacity-0 transition focus-visible:opacity-100 group-hover:opacity-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+            {attachNotice && (
+              <span role="status" className="text-xs text-red-600 dark:text-red-400">
+                {attachNotice}
+              </span>
+            )}
           </div>
         )}
 
@@ -825,30 +920,15 @@ export const ComposerBox: React.FC<{ tab: WorkbenchTab }> = ({ tab }) => {
               )}
             </div>
 
-            {/* Images */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              className="hidden"
-              onChange={async (e) => {
-                const files = Array.from(e.target.files || [])
-                for (const f of files) {
-                  const att = await readFileAsImageAttachment(f)
-                  if (att) addImageToTab(tab.id, att)
-                }
-                e.target.value = ''
-              }}
-            />
+            {/* Attach files, folders or pictures (they can also be dropped or pasted) */}
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              title="添加图片（也可以直接粘贴或拖进来）"
-              aria-label="添加图片"
+              onClick={pickAttachments}
+              title="添加文件、文件夹或图片（也可以直接拖进来或粘贴）"
+              aria-label="添加附件"
               className="rounded-full p-1.5 text-claude-muted transition hover:bg-claude-elevated hover:text-claude-text"
             >
-              <ImagePlus className="h-3.5 w-3.5" />
+              <Paperclip className="h-3.5 w-3.5" />
             </button>
           </div>
 

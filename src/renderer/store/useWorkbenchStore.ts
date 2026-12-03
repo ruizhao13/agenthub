@@ -2,11 +2,14 @@ import type { BranchPoint, BranchingPromptPayload } from '@shared/branching'
 import { create } from 'zustand'
 import type {
   AccountProfile,
+  AgentRequest,
+  AgentRequestResult,
   AgentTeamSnapshot,
   AgentVendor,
   ChatTurnMessage,
   EffortLevel,
   EnvironmentOverview,
+  FileAttachment,
   FileSnapshotPoint,
   GitStatusSummary,
   ImageAttachment,
@@ -57,6 +60,8 @@ export interface WorkbenchTab {
   draftText: string
   quotes: QuoteItem[]
   images: ImageAttachment[]
+  /** Files and folders attached to the draft, by path. */
+  files: FileAttachment[]
   pendingPermissions: PendingPermissionRequest[]
   pendingQuestions: PendingAskQuestionRequest[]
   rateLimitAlert: RateLimitAlert | null
@@ -84,6 +89,7 @@ interface QueuedContent {
   text: string
   quotes: QuoteItem[]
   images: ImageAttachment[]
+  files: FileAttachment[]
 }
 
 /** A pending "continue from just before this message", with a short label for the notice. */
@@ -148,7 +154,8 @@ interface WorkbenchState {
 
   openHistoricalSession: (
     summary: SessionSummary,
-    opts?: { inNewTab?: boolean; inSplitPane?: boolean }
+    /** `background`: add the tab without showing it (for a turn another chat asked for). */
+    opts?: { inNewTab?: boolean; inSplitPane?: boolean; background?: boolean }
   ) => Promise<void>
   createDraftTab: (opts: {
     cwd: string
@@ -158,7 +165,13 @@ interface WorkbenchState {
     useWorktree?: boolean
     worktreeName?: string
     inSplitPane?: boolean
+    background?: boolean
   }) => string
+  /**
+   * What a chat asked for through AgentHub's chat tools: a turn in another chat, a new chat, or
+   * another chat's mode. Done in a tab opened in the background; the main process gets the outcome.
+   */
+  handleAgentRequest: (req: AgentRequest) => Promise<void>
 
   updateTabDraft: (tabId: string, text: string) => void
   setTabModel: (tabId: string, model: string) => void
@@ -182,6 +195,9 @@ interface WorkbenchState {
   removeQuoteFromTab: (tabId: string, quoteId: string) => void
   addImageToTab: (tabId: string, img: ImageAttachment) => void
   removeImageFromTab: (tabId: string, imgId: string) => void
+  /** Attaches files or folders by path; one already attached is not added twice. */
+  addFilesToTab: (tabId: string, files: FileAttachment[]) => void
+  removeFileFromTab: (tabId: string, fileId: string) => void
 
   /**
    * Sends the composer's draft, or with `edit` an edited user message from just before it, or
@@ -190,7 +206,9 @@ interface WorkbenchState {
   sendTabPrompt: (
     tabId: string,
     edit?: { messageId: string; text: string },
-    content?: QueuedContent
+    content?: QueuedContent,
+    /** `origin: 'agent'`: sent by another chat, not typed by the user. */
+    opts?: { origin?: 'agent' }
   ) => Promise<void>
   interruptTabRun: (tabId: string) => Promise<void>
   /**
@@ -352,10 +370,11 @@ function mergeLocalNotes(
   return out
 }
 
-/** Text, images and quotes of a user message, to send it again. */
+/** Text, images, files and quotes of a user message, to send it again. */
 function promptOfMessage(msg: ChatTurnMessage | undefined): {
   text: string
   images: ImageAttachment[]
+  files: FileAttachment[]
   quotes: QuoteItem[]
 } {
   const text = (msg?.blocks || [])
@@ -374,17 +393,32 @@ function promptOfMessage(msg: ChatTurnMessage | undefined): {
         ]
       : []
   )
-  return { text, images, quotes: msg?.quotes || [] }
+  // Fresh ids: files of several messages may meet in one composer
+  const files = (msg?.files || []).map((f, i) => ({ ...f, id: `${msg!.id}_file_${i}` }))
+  return { text, images, files, quotes: msg?.quotes || [] }
 }
 
-/** Text, images and quotes of the tab's last user message, to send it again. */
+/** Text, images, files and quotes of the tab's last user message, to send it again. */
 function lastUserPromptOf(tab: WorkbenchTab): {
   text: string
   images: ImageAttachment[]
+  files: FileAttachment[]
   quotes: QuoteItem[]
 } {
   const prompt = promptOfMessage([...tab.messages].reverse().find((m) => m.role === 'user'))
   return { ...prompt, text: prompt.text || '请继续完成刚才没有完成的任务。' }
+}
+
+/** Requests from other chats, one at a time per chat, so two never open the same chat twice. */
+const agentRequestChains = new Map<string, Promise<void>>()
+
+function inAgentChain(key: string, work: () => Promise<void>): Promise<void> {
+  const next = (agentRequestChains.get(key) || Promise.resolve()).then(work, work)
+  agentRequestChains.set(key, next)
+  void next.finally(() => {
+    if (agentRequestChains.get(key) === next) agentRequestChains.delete(key)
+  })
+  return next
 }
 
 /** One short line naming a message, for notices like "已回到「…」之前". */
@@ -397,13 +431,15 @@ function isWorking(tab: WorkbenchTab): boolean {
   )
 }
 
-/** The same message: its text, or for a picture-only message, its pictures. */
+/** The same message: its text, or for a message without text, its pictures and files. */
 function samePrompt(a: ChatTurnMessage, b: ChatTurnMessage): boolean {
   const pa = promptOfMessage(a)
   const pb = promptOfMessage(b)
   const ta = pa.text.replace(/\s+/g, ' ').trim()
   const tb = pb.text.replace(/\s+/g, ' ').trim()
-  return ta || tb ? ta === tb : pa.images.length === pb.images.length
+  return ta || tb
+    ? ta === tb
+    : pa.images.length === pb.images.length && pa.files.length === pb.files.length
 }
 
 function promptPreview(text: string): string {
@@ -531,6 +567,7 @@ function makeDefaultTab(
     draftText: '',
     quotes: [],
     images: [],
+    files: [],
     pendingPermissions: [],
     pendingQuestions: [],
     rateLimitAlert: null,
@@ -684,7 +721,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ newSessionModalOpen: false, newSessionPresetCwd: null }),
 
   setAccounts: (accounts) => set({ accounts }),
-  setProjectGroups: (projectGroups) => set({ projectGroups }),
+  setProjectGroups: (projectGroups) =>
+    set((s) => {
+      // A chat renamed in the sidebar (or retitled by Claude Code) gets the same name on its tab
+      const titles = new Map<string, string>()
+      for (const g of projectGroups) for (const ses of g.sessions) titles.set(ses.sessionId, ses.title)
+      let retitled = false
+      const tabs = s.tabs.map((t) => {
+        const title = t.sessionId ? titles.get(t.sessionId) : undefined
+        if (!title || title === t.title) return t
+        retitled = true
+        return { ...t, title }
+      })
+      return retitled ? { projectGroups, tabs } : { projectGroups }
+    }),
   setAgentTeams: (agentTeams) => set({ agentTeams }),
   setVendorModels: (vendorModels) =>
     set((s) => ({
@@ -789,6 +839,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const state = get()
     const existing = state.tabs.find((t) => t.sessionId === summary.sessionId)
     if (existing) {
+      if (opts?.background) return
       if (opts?.inSplitPane && existing.id !== state.activeTabId) {
         set({ splitTabId: existing.id, focusedPaneTabId: existing.id })
       } else {
@@ -828,7 +879,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       isLoadingHistory: true
     }
 
-    if (opts?.inSplitPane) {
+    if (opts?.background && state.tabs.length > 0) {
+      // Opened for another chat's request: next to the others, without taking the screen
+      set((s) => ({ tabs: [...s.tabs, newTab] }))
+    } else if (opts?.inSplitPane) {
       set((s) => ({
         tabs: [...s.tabs, newTab],
         splitTabId: newTab.id,
@@ -884,7 +938,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     vendor,
     useWorktree = false,
     worktreeName = '',
-    inSplitPane = false
+    inSplitPane = false,
+    background = false
   }) => {
     const state = get()
     const acct =
@@ -904,7 +959,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         : `新建对话 · ${cwd.split('/').filter(Boolean).pop() || 'Project'}`
     }
 
-    if (inSplitPane) {
+    if (background && state.tabs.length > 0) {
+      set((s) => ({ tabs: [...s.tabs, tab] }))
+    } else if (inSplitPane) {
       set((s) => ({
         tabs: [...s.tabs, tab],
         splitTabId: tab.id,
@@ -919,6 +976,151 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     get().refreshGitForCwd(cwd)
     return tab.id
+  },
+
+  handleAgentRequest: async (req) => {
+    const answer = (result: Omit<AgentRequestResult, 'requestId'>): void => {
+      void window.agentHub
+        .answerAgentRequest({ requestId: req.requestId, ...result })
+        .catch(() => {})
+    }
+    const tabOf = (id: string): WorkbenchTab | undefined => get().tabs.find((t) => t.id === id)
+
+    if (req.kind === 'mode') {
+      const mode = req.permissionMode
+      if (req.sessionId && mode) {
+        set((s) => ({
+          tabs: s.tabs.map((t) => (t.sessionId === req.sessionId ? { ...t, permissionMode: mode } : t))
+        }))
+      }
+      answer({ ok: true })
+      return
+    }
+
+    const text = (req.text || '').trim()
+    if (!text) {
+      answer({ ok: false, error: '没有要发的内容' })
+      return
+    }
+    // The asking chat's account, when it is a Claude account here
+    const askerAccount = accountForVendor('claude', get().accounts, req.accountId)
+    const askerAccountId = askerAccount?.id === req.accountId ? req.accountId : null
+
+    await inAgentChain(req.kind === 'start' ? `start:${req.requestId}` : `chat:${req.sessionId}`, async () => {
+      try {
+        let tabId: string
+        if (req.kind === 'start') {
+          tabId = get().createDraftTab({
+            cwd: req.cwd,
+            accountId: askerAccountId || undefined,
+            vendor: 'claude',
+            background: true
+          })
+          set((s) => ({
+            tabs: s.tabs.map((t) =>
+              t.id === tabId
+                ? {
+                    ...t,
+                    ...(req.model ? { model: req.model } : {}),
+                    ...(req.effort ? { effort: req.effort } : {}),
+                    ...(req.permissionMode ? { permissionMode: req.permissionMode } : {})
+                  }
+                : t
+            )
+          }))
+        } else {
+          const sessionId = req.sessionId || ''
+          const open = get().tabs.find((t) => t.sessionId === sessionId)
+          if (open) {
+            tabId = open.id
+          } else {
+            const known = get()
+              .projectGroups.flatMap((g) => g.sessions)
+              .find((s) => s.sessionId === sessionId)
+            const summary: SessionSummary = known || {
+              sessionId,
+              projectSlug: req.cwd.replace(/[/.]/g, '-'),
+              cwd: req.cwd,
+              projectName: req.cwd.split('/').filter(Boolean).pop() || req.cwd,
+              title: `会话 ${sessionId.slice(0, 8)}`,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              status: 'idle',
+              snapshotCount: 0
+            }
+            await get().openHistoricalSession(summary, { background: true })
+            const opened = get().tabs.find((t) => t.sessionId === sessionId)
+            if (!opened) throw new Error('没能打开这个对话')
+            tabId = opened.id
+            // Opened for the asking chat: its account (that one is working now) and, unless this
+            // chat has a mode of its own, its mode
+            set((s) => ({
+              tabs: s.tabs.map((t) =>
+                t.id === tabId
+                  ? {
+                      ...t,
+                      ...(askerAccountId ? { accountId: askerAccountId } : {}),
+                      ...(!summary.permissionMode && req.permissionMode
+                        ? { permissionMode: req.permissionMode }
+                        : {}),
+                      ...(req.effort ? { effort: req.effort } : {})
+                    }
+                  : t
+              )
+            }))
+          }
+          // An open tab whose account is out of quota moves to the asking chat's account
+          const tab = tabOf(tabId)
+          const account = get().accounts.find((a) => a.id === tab?.accountId)
+          if (
+            tab &&
+            askerAccountId &&
+            tab.accountId !== askerAccountId &&
+            (account?.rateLimitedUntil || 0) > Date.now()
+          ) {
+            await get().switchTabAccount(tabId, askerAccountId)
+          }
+        }
+
+        // The tab's last turn may still be settling in this window
+        for (let waited = 0; waited < 8_000; waited += 200) {
+          const t = tabOf(tabId)
+          if (!t || !isWorking(t)) break
+          await new Promise((r) => setTimeout(r, 200))
+        }
+        const tab = tabOf(tabId)
+        if (!tab) throw new Error('标签页已经关掉了')
+        if (isWorking(tab)) {
+          // Still working: the message goes to that turn, as one the user sends meanwhile
+          const accepted = await window.agentHub
+            .pushPrompt({ tabId, runId: tab.activeRunId, text, quotes: [], images: [], files: [] })
+            .catch(() => false)
+          if (accepted) {
+            answer({ ok: true, tabId })
+            return
+          }
+        }
+        await get().sendTabPrompt(
+          tabId,
+          undefined,
+          { text, quotes: [], images: [], files: [] },
+          { origin: 'agent' }
+        )
+        const after = tabOf(tabId)
+        if (req.kind === 'start' && req.title && after) {
+          set((s) => ({
+            tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, title: req.title! } : t))
+          }))
+        }
+        if (after?.status === 'error') {
+          answer({ ok: false, error: after.errorBanner || '这一轮没能开始', tabId })
+        } else {
+          answer({ ok: true, tabId })
+        }
+      } catch (err) {
+        answer({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      }
+    })
   },
 
   updateTabDraft: (tabId, text) =>
@@ -1067,18 +1269,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       )
     })),
 
-  sendTabPrompt: async (tabId, edit, content) => {
+  addFilesToTab: (tabId, files) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId) return t
+        const fresh = files.filter(
+          (f, i) => !t.files.some((x) => x.path === f.path) && files.findIndex((x) => x.path === f.path) === i
+        )
+        return fresh.length > 0 ? { ...t, files: [...t.files, ...fresh] } : t
+      })
+    })),
+
+  removeFileFromTab: (tabId, fileId) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId ? { ...t, files: t.files.filter((f) => f.id !== fileId) } : t
+      )
+    })),
+
+  sendTabPrompt: async (tabId, edit, content, opts) => {
     const state = get()
     const tab = state.tabs.find((t) => t.id === tabId)
     if (!tab) return
-    // An edited message is sent instead of the draft, keeping the original's images and quotes
+    // An edited message is sent instead of the draft, keeping the original's attachments and quotes
     const edited = edit ? tab.messages.find((m) => m.id === edit.messageId) : undefined
     if (edit && (!edited?.uuid || !tab.sessionId)) return
     const original = edited ? promptOfMessage(edited) : null
     const text = edit ? edit.text : content ? content.text : tab.draftText
     const quotes = original ? original.quotes : content ? content.quotes : tab.quotes
     const images = original ? original.images : content ? content.images : tab.images
-    if (!text.trim() && quotes.length === 0 && images.length === 0) {
+    const files = original ? original.files : content ? content.files : tab.files
+    if (!text.trim() && quotes.length === 0 && images.length === 0 && files.length === 0) {
       return
     }
 
@@ -1093,6 +1314,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         accountId: tab.accountId,
         accountLabel: sending?.label,
         quotes: quotes.length > 0 ? [...quotes] : undefined,
+        files: files.length > 0 ? [...files] : undefined,
         blocks: [
           ...images.map((img) => ({
             type: 'image' as const,
@@ -1106,12 +1328,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId
-            ? { ...t, messages: [...t.messages, queuedMsg], draftText: '', quotes: [], images: [] }
+            ? {
+                ...t,
+                messages: [...t.messages, queuedMsg],
+                draftText: '',
+                quotes: [],
+                images: [],
+                files: []
+              }
             : t
         )
       }))
       const accepted = await window.agentHub
-        .pushPrompt({ tabId, runId: tab.activeRunId, text, quotes, images })
+        .pushPrompt({ tabId, runId: tab.activeRunId, text, quotes, images, files })
         .catch(() => false)
       if (!accepted) {
         // The turn was already finishing (or is not Claude's): it goes out once the turn is done
@@ -1160,6 +1389,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       accountId: tab.accountId,
       accountLabel: acct?.label,
       quotes: quotes.length > 0 ? [...quotes] : undefined,
+      files: files.length > 0 ? [...files] : undefined,
       blocks: [
         ...images.map((img) => ({
           type: 'image' as const,
@@ -1185,9 +1415,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       text,
       quotes,
       images,
+      files,
       useWorktree: !tab.sessionId ? tab.useWorktree : false,
       worktreeName: !tab.sessionId ? tab.worktreeName : undefined,
-      ...(branchFrom ? { branchFrom } : {})
+      ...(branchFrom ? { branchFrom } : {}),
+      ...(opts?.origin ? { origin: opts.origin } : {})
     }
 
     const nextTitle =
@@ -1217,7 +1449,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               : []),
             userMsg
           ],
-          ...(edit || content ? {} : { draftText: '', quotes: [], images: [] }),
+          ...(edit || content ? {} : { draftText: '', quotes: [], images: [], files: [] }),
           stopRequested: false,
           branchFrom: null,
           lastBranchFrom: branchFrom,
@@ -1302,7 +1534,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const merged: QueuedContent = {
       text: parts.map((p) => p.text).filter(Boolean).join('\n\n'),
       quotes: parts.flatMap((p) => p.quotes),
-      images: parts.flatMap((p) => p.images)
+      images: parts.flatMap((p) => p.images),
+      files: parts.flatMap((p) => p.files)
     }
     if (!stopped && ended === 'idle' && !isWorking(tab) && tab.status !== 'error') {
       await get().sendTabPrompt(tabId, undefined, merged)
@@ -1317,6 +1550,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               draftText: [t.draftText.trim(), merged.text].filter(Boolean).join('\n\n'),
               quotes: [...t.quotes, ...merged.quotes],
               images: [...t.images, ...merged.images],
+              files: [...t.files, ...merged.files],
               messages: [
                 ...t.messages,
                 localNote(`有 ${left.length} 条消息在 Claude 停下前没送到，已放回输入框。`)
@@ -1376,6 +1610,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       text: original ? original.text : fallback.text,
       quotes: original ? original.quotes : fallback.quotes,
       images: original ? original.images : fallback.images,
+      files: original ? original.files || [] : fallback.files,
       useWorktree: original?.useWorktree,
       worktreeName: original?.worktreeName,
       retry: { reason: 'rate_limit' },
@@ -1415,7 +1650,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const tab = get().tabs.find((t) => t.id === tabId)
     if (!tab) return
 
-    const { text, images, quotes } = lastUserPromptOf(tab)
+    const { text, images, files, quotes } = lastUserPromptOf(tab)
     const runId = makeRunId()
 
     set((s) => ({
@@ -1446,6 +1681,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       text,
       quotes,
       images,
+      files,
       useWorktree: !tab.sessionId ? tab.useWorktree : false,
       worktreeName: !tab.sessionId ? tab.worktreeName : undefined,
       retry: { reason: 'error' },
@@ -1699,7 +1935,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         if (idx < 0 || !msg.uuid) return t
         const prompt = promptOfMessage(msg)
         const draftEmpty =
-          !t.draftText.trim() && t.quotes.length === 0 && t.images.length === 0
+          !t.draftText.trim() &&
+          t.quotes.length === 0 &&
+          t.images.length === 0 &&
+          t.files.length === 0
         return {
           ...t,
           messages: t.messages.slice(0, idx),
@@ -1711,7 +1950,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           },
           // Like Claude Code's rewind: the message comes back to be edited and sent again
           ...(draftEmpty
-            ? { draftText: prompt.text, quotes: prompt.quotes, images: prompt.images }
+            ? {
+                draftText: prompt.text,
+                quotes: prompt.quotes,
+                images: prompt.images,
+                files: prompt.files
+              }
             : {}),
           errorBanner: null,
           rateLimitAlert: null
@@ -1729,7 +1973,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return {
           ...t,
           branchFrom: null,
-          ...(untouched ? { draftText: '', quotes: [], images: [] } : {})
+          ...(untouched ? { draftText: '', quotes: [], images: [], files: [] } : {})
         }
       })
     }))
@@ -1756,6 +2000,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       draftText: prompt.text,
       quotes: prompt.quotes,
       images: prompt.images,
+      files: prompt.files,
       branchFrom: {
         beforeUserUuid: msg.uuid,
         fromSessionId: src.sessionId,

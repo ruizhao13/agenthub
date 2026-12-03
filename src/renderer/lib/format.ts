@@ -105,3 +105,11 @@ export function quotaSummary(
   const label = quotaWindowLabel(fullest.windowMinutes)
   return { text: `${label} ${pct}%`, label, usedPercent: pct }
 }
+
+/** What an attached file is, for its chip: 文件夹, or its extension (PDF, DOCX…). */
+export function fileKindLabel(f: { name: string; isDirectory?: boolean }): string {
+  if (f.isDirectory) return '文件夹'
+  const dot = f.name.lastIndexOf('.')
+  const ext = dot > 0 ? f.name.slice(dot + 1) : ''
+  return ext && ext.length <= 8 ? ext.toUpperCase() : '文件'
+}

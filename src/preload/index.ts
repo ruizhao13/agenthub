@@ -1,16 +1,20 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   AccountProfile,
+  AgentRequest,
+  AgentRequestResult,
   AgentTeamSnapshot,
   AskQuestionAnswerInput,
   ClaudeBinaryStatus,
   CreateSubscriptionAccountInput,
   DesktopBridgeStatus,
   EnvironmentOverview,
+  FileAttachment,
   GitStatusSummary,
   ImportTokenAccountInput,
   ImportTokenResult,
   PermissionDecisionInput,
+  PickedAttachment,
   ProjectGroup,
   SaveApiEndpointAccountInput,
   PushPromptPayload,
@@ -36,6 +40,31 @@ export const agentHubApi = {
     ipcRenderer.invoke('dialog:pick-directory'),
   openPathInFinder: (targetPath: string): Promise<boolean> =>
     ipcRenderer.invoke('shell:open-path', targetPath),
+  /** Selects the file (or folder) in a Finder window, without opening it. */
+  showInFolder: (targetPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('shell:show-in-folder', targetPath),
+
+  // Attachments: files go by their path on this Mac, as in Claude.app
+  /** A dropped or pasted file's path, or '' for data that has none (e.g. from a web page). */
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file) || ''
+    } catch {
+      return ''
+    }
+  },
+  /** The attach dialog: files and folders, several at once. */
+  pickAttachments: (): Promise<PickedAttachment[]> => ipcRenderer.invoke('attachments:pick'),
+  /** Files and folders by path, as attachments; paths that don't exist are left out. */
+  describePaths: (paths: string[]): Promise<FileAttachment[]> =>
+    ipcRenderer.invoke('attachments:describe', paths),
+  /** Saves data that has no file of its own, so it can be attached by path. */
+  savePastedFile: (
+    data: Uint8Array,
+    mimeType: string,
+    name: string
+  ): Promise<{ file?: FileAttachment; error?: string }> =>
+    ipcRenderer.invoke('attachments:save-pasted', data, mimeType, name),
 
   // Multi-account pool
   listAccounts: (): Promise<AccountProfile[]> =>
@@ -184,7 +213,17 @@ export const agentHubApi = {
   killPty: (ptyId: string): Promise<boolean> =>
     ipcRenderer.invoke('pty:kill', ptyId),
 
+  /** What the window did with a chat's request (see onAgentRequest). */
+  answerAgentRequest: (result: AgentRequestResult): Promise<boolean> =>
+    ipcRenderer.invoke('agent:answer', result),
+
   // Subscriptions
+  /** A chat asks, through AgentHub's chat tools, for a turn in another chat or a new chat. */
+  onAgentRequest: (cb: (req: AgentRequest) => void): (() => void) => {
+    const handler = (_e: unknown, req: AgentRequest): void => cb(req)
+    ipcRenderer.on('agent:request', handler)
+    return () => ipcRenderer.removeListener('agent:request', handler)
+  },
   onStreamEvent: (cb: (evt: StreamEventEnvelope) => void): (() => void) => {
     const handler = (_e: unknown, evt: StreamEventEnvelope): void => cb(evt)
     ipcRenderer.on('stream:event', handler)

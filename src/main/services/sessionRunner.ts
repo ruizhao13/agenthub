@@ -23,6 +23,7 @@ import type {
   AskQuestionItem,
   ChatContentBlock,
   ChatTurnMessage,
+  FileAttachment,
   ImageAttachment,
   PendingAskQuestionRequest,
   PendingPermissionRequest,
@@ -49,8 +50,17 @@ import {
 } from '@shared/relay'
 import { DEFAULT_EFFORT, isEffortLevel } from '@shared/effort'
 import { buildQuotedPrompt } from '@shared/quotes'
+import { withFileMentions } from '@shared/attachments'
 import type { BranchingPromptPayload } from '@shared/branching'
 import type { AccountPoolManager } from './accountPool'
+import {
+  CHAT_TOOLS_PROMPT,
+  CHAT_TOOLS_SERVER,
+  READ_ONLY_CHAT_TOOLS,
+  SEND_MESSAGE_REDIRECT,
+  type ChatTools,
+  type TurnEnd
+} from './chatTools'
 import { claudeAppStartedAt } from './claudeAppRecords'
 import { resolveClaudeBinary } from './claudeBinary'
 import type { GitService } from './gitService'
@@ -75,6 +85,10 @@ interface ActiveRunHandle {
   actualSdkMode?: string
   /** The turn's input: still open while it runs, so a message sent meanwhile reaches Claude. */
   input?: PromptInput
+  /** The turn ended with an error (not a quota one). */
+  failed?: boolean
+  /** Stopped by the user, or replaced by a newer turn of the same tab. */
+  interrupted?: boolean
 }
 
 /**
@@ -118,13 +132,17 @@ class PromptInput {
   }
 }
 
-/** A prompt as Claude Code takes it: plain text, or images followed by the text. */
+/**
+ * A prompt as Claude Code takes it: plain text, or images followed by the text. Attached files
+ * lead the text as `@"path"` mentions, which Claude Code reads itself, as with Claude.app.
+ */
 function userMessageContent(
   text: string,
   quotes: QuoteItem[],
-  images: ImageAttachment[]
+  images: ImageAttachment[],
+  files: FileAttachment[]
 ): SDKUserMessage['message']['content'] | null {
-  const structuredText = buildStructuredPromptText(text, quotes)
+  const structuredText = withFileMentions(buildStructuredPromptText(text, quotes), files)
   if (images.length === 0) return structuredText || null
   return [
     ...images.map((img) => ({
@@ -173,6 +191,7 @@ interface LastPromptRecord {
   sessionId: string
   text: string
   imageCount: number
+  fileCount: number
   isContinuation: boolean
 }
 
@@ -279,6 +298,10 @@ export class ClaudeSessionRunner {
   private lastPromptByTab = new Map<string, LastPromptRecord>()
   /** Chats already told they are open in Claude.app, with that Claude.app run's start time. */
   private remindedInClaudeApp = new Map<string, number>()
+  /** The tools that let a chat work with other chats (see chatTools.ts). */
+  private chatTools: ChatTools | null = null
+  /** The chat each tab's last turn ran, kept after the turn ends. */
+  private lastSessionByTab = new Map<string, string>()
 
   constructor(
     private readonly accountPool: AccountPoolManager,
@@ -291,6 +314,44 @@ export class ClaudeSessionRunner {
 
   public isTabRunning(tabId: string): boolean {
     return this.activeRuns.has(tabId)
+  }
+
+  /** Every Claude turn from now on gets these tools. */
+  public setChatTools(tools: ChatTools): void {
+    this.chatTools = tools
+  }
+
+  /** The tab whose turn runs this chat now, or null. */
+  public runningTabOf(sessionId: string): string | null {
+    if (!sessionId) return null
+    for (const run of this.activeRuns.values()) {
+      if (run.sessionId === sessionId) return run.tabId
+    }
+    return null
+  }
+
+  /** The chat a tab's current or last turn ran; '' until Claude Code has started it. */
+  public sessionOfTab(tabId: string): string {
+    return this.activeRuns.get(tabId)?.sessionId || this.lastSessionByTab.get(tabId) || ''
+  }
+
+  /**
+   * A message from another chat for this chat's running turn: Claude gets it with the next tool
+   * result, or as the next turn right after this one. False when no turn of it runs here, or the
+   * one that does is already finishing.
+   */
+  public pushToSession(sessionId: string, text: string): boolean {
+    if (!sessionId) return false
+    for (const run of this.activeRuns.values()) {
+      if (run.sessionId !== sessionId || !run.input?.isOpen) continue
+      return run.input.push({
+        type: 'user',
+        session_id: run.sessionId,
+        parent_tool_use_id: null,
+        message: { role: 'user', content: text }
+      })
+    }
+    return false
   }
 
   /** Sends an event tagged with the turn that produced it. */
@@ -316,6 +377,7 @@ export class ClaudeSessionRunner {
   public async interruptTab(tabId: string): Promise<boolean> {
     const handle = this.activeRuns.get(tabId)
     if (!handle) return false
+    handle.interrupted = true
     // Detach first: whatever this turn does while shutting down must not touch a newer turn.
     this.activeRuns.delete(tabId)
     handle.input?.close()
@@ -371,7 +433,12 @@ export class ClaudeSessionRunner {
   public pushPrompt(payload: PushPromptPayload): boolean {
     const run = this.activeRuns.get(payload.tabId)
     if (!run?.input?.isOpen || run.runId !== payload.runId) return false
-    const content = userMessageContent(payload.text, payload.quotes, payload.images)
+    const content = userMessageContent(
+      payload.text,
+      payload.quotes,
+      payload.images,
+      payload.files || []
+    )
     if (!content) return false
     return run.input.push({
       type: 'user',
@@ -392,20 +459,24 @@ export class ClaudeSessionRunner {
 
     const recorded = this.sessionIndex.findLastUserPrompt(sessionId)
     if (!recorded) return false
-    const isRecorded = (text: string, imageCount: number): boolean =>
+    const isRecorded = (text: string, imageCount: number, fileCount: number): boolean =>
       normalizePromptText(recorded.text) === normalizePromptText(text) &&
-      recorded.imageCount === imageCount
+      recorded.imageCount === imageCount &&
+      recorded.fileCount === fileCount
 
     // Every attempt is remembered, even one that never started, so this is the failed one
     const previous = this.lastPromptByTab.get(payload.tabId)
     const failed = previous && previous.sessionId === sessionId ? previous : null
     if (!failed) {
       // Retrying from history after a restart: judge by the transcript alone
-      return isAgentHubNote(recorded.text) || isRecorded(payload.text, payload.images.length)
+      return (
+        isAgentHubNote(recorded.text) ||
+        isRecorded(payload.text, payload.images.length, payload.files.length)
+      )
     }
     // A failed "continue" note only follows a prompt that was already recorded
     if (failed.isContinuation) return true
-    return isRecorded(failed.text, failed.imageCount)
+    return isRecorded(failed.text, failed.imageCount, failed.fileCount)
   }
 
   /**
@@ -661,8 +732,9 @@ export class ClaudeSessionRunner {
    * Supports seamless cross-account handoff on the exact same `sessionId`.
    */
   public async sendPrompt(
-    requested: SendPromptPayload
+    received: SendPromptPayload
   ): Promise<SendPromptResult> {
+    const requested: SendPromptPayload = { ...received, files: received.files || [] }
     // Interrupt previous run on same tab if still active
     if (this.activeRuns.has(requested.tabId)) {
       await this.interruptTab(requested.tabId)
@@ -676,7 +748,8 @@ export class ClaudeSessionRunner {
           ...requested,
           text: continuationPrompt(requested.retry!.reason),
           quotes: [],
-          images: []
+          images: [],
+          files: []
         }
       : requested
     // Remember the attempt before anything can fail, so a retry knows what it is retrying
@@ -685,6 +758,7 @@ export class ClaudeSessionRunner {
       sessionId: payload.sessionId || '',
       text: payload.text,
       imageCount: payload.images.length,
+      fileCount: payload.files.length,
       isContinuation: sentAsContinuation
     })
 
@@ -764,6 +838,7 @@ export class ClaudeSessionRunner {
       expectedSdkMode: autoBlockedByEndpoint ? 'default' : mapUiModeToSdkMode(uiMode)
     }
     this.activeRuns.set(payload.tabId, runHandle)
+    this.chatTools?.noteTurnStarted(currentSessionId, payload.origin)
 
     // Launch async stream processing without blocking IPC caller
     this.executeSdkTurn(
@@ -818,7 +893,8 @@ export class ClaudeSessionRunner {
       parent_tool_use_id: null,
       message: {
         role: 'user',
-        content: userMessageContent(payload.text, payload.quotes, payload.images) ?? ''
+        content:
+          userMessageContent(payload.text, payload.quotes, payload.images, payload.files) ?? ''
       }
     })
     runHandle.input = input
@@ -945,7 +1021,20 @@ export class ClaudeSessionRunner {
 
     let stderrBuffer = ''
     const effectiveModel = payload.model?.trim() || undefined
-    const { query } = await dynamicImportEsm('@anthropic-ai/claude-agent-sdk')
+    const sdk = await dynamicImportEsm('@anthropic-ai/claude-agent-sdk')
+    const { query } = sdk
+    // Tools to open, message and read other chats, and to hear back when they finish
+    const chatServer = this.chatTools?.serverFor(sdk, {
+      tabId: payload.tabId,
+      sessionId: () => runHandle.sessionId || payload.sessionId || '',
+      cwd,
+      accountId,
+      model: effectiveModel,
+      effort,
+      permissionMode: () => runHandle.uiMode
+    })
+    // Reading other chats needs no card, in any mode
+    const allowRules = [...sessionAllowRules, ...(chatServer ? READ_ONLY_CHAT_TOOLS : [])]
 
     const sdkQuery = query({
       prompt: input.stream(),
@@ -962,14 +1051,16 @@ export class ClaudeSessionRunner {
         permissionMode: sdkPermMode,
         // Only a turn started in bypass may skip checks inside Claude Code itself
         allowDangerouslySkipPermissions: runHandle.launchedWithBypass,
-        ...(sessionAllowRules.length > 0 ? { allowedTools: sessionAllowRules } : {}),
+        ...(allowRules.length > 0 ? { allowedTools: allowRules } : {}),
+        ...(chatServer ? { mcpServers: { [CHAT_TOOLS_SERVER]: chatServer } } : {}),
         canUseTool,
         enableFileCheckpointing: true,
         includePartialMessages: true,
         settingSources: ['user', 'project', 'local'],
         systemPrompt: {
           type: 'preset',
-          preset: 'claude_code'
+          preset: 'claude_code',
+          ...(chatServer ? { append: CHAT_TOOLS_PROMPT } : {})
         },
         tools: {
           type: 'preset',
@@ -980,6 +1071,23 @@ export class ClaudeSessionRunner {
             {
               hooks: [
                 async (hookInput) => {
+                  // Claude Code's SendMessage reaches only its own running peers: a message for
+                  // another chat goes through AgentHub's send_message instead
+                  if (
+                    chatServer &&
+                    hookInput.hook_event_name === 'PreToolUse' &&
+                    hookInput.tool_name === 'SendMessage' &&
+                    this.chatTools?.isChatRef((hookInput.tool_input as { to?: unknown } | undefined)?.to)
+                  ) {
+                    return {
+                      continue: true,
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason: SEND_MESSAGE_REDIRECT
+                      }
+                    }
+                  }
                   // In Auto and Bypass, questions are answered here so AgentHub's card always
                   // shows (Claude Code may not ask canUseTool about them in these modes)
                   if (
@@ -1096,6 +1204,7 @@ export class ClaudeSessionRunner {
       if (!sid) return
       if (runHandle.sessionId !== sid) {
         runHandle.sessionId = sid
+        this.lastSessionByTab.set(payload.tabId, sid)
         const attempt = this.lastPromptByTab.get(payload.tabId)
         if (attempt?.runId === runHandle.runId) attempt.sessionId = sid
         this.sessionIndex.bindSessionToAccount(sid, accountId)
@@ -1186,6 +1295,7 @@ export class ClaudeSessionRunner {
             combinedErr
           )
         } else {
+          runHandle.failed = true
           this.emitFor(runHandle, {
             tabId: payload.tabId,
             sessionId: runHandle.sessionId,
@@ -1221,6 +1331,21 @@ export class ClaudeSessionRunner {
         accountLabel,
         kind: 'turn_complete',
         status: rateLimitEmitted ? 'rate_limited' : 'idle'
+      })
+
+      // Tell the chats that started this one or messaged it (out of quota, the relay goes on)
+      const ended: TurnEnd = rateLimitEmitted
+        ? 'rate_limited'
+        : runHandle.interrupted || runHandle.abortController.signal.aborted
+          ? 'stopped'
+          : runHandle.failed
+            ? 'error'
+            : 'idle'
+      this.chatTools?.onTurnEnded({
+        sessionId: runHandle.sessionId,
+        tabId: payload.tabId,
+        accountId,
+        status: ended
       })
 
       // List the chat in Claude.app too (it shows after Claude.app's next start)
@@ -1485,6 +1610,7 @@ export class ClaudeSessionRunner {
         if (rl.isRateLimit) {
           emitRateLimitRelay(errCombined)
         } else if (errCombined) {
+          runHandle.failed = true
           this.emitFor(runHandle, {
             tabId: payload.tabId,
             sessionId: runHandle.sessionId,
