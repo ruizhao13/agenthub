@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { FileDiff, TerminalSquare, Users, X } from 'lucide-react'
 import { GitDiffViewer } from './GitDiffViewer'
 import { TerminalDrawer } from './TerminalDrawer'
@@ -16,15 +17,24 @@ const DRAWER_TABS = [
   { id: 'terminal', label: '终端', Icon: TerminalSquare }
 ] as const
 
-export const RightDrawer: React.FC = () => {
-  const open = useWorkbenchStore((s) => s.rightDrawerOpen)
+export const RightDrawer = React.memo(function RightDrawer() {
   const activeDrawerTab = useWorkbenchStore((s) => s.rightDrawerTab)
   const setRightDrawer = useWorkbenchStore((s) => s.setRightDrawer)
-  const tabs = useWorkbenchStore((s) => s.tabs)
-  const focusedPaneTabId = useWorkbenchStore((s) => s.focusedPaneTabId)
-  const activeTabId = useWorkbenchStore((s) => s.activeTabId)
-  const agentTeams = useWorkbenchStore((s) => s.agentTeams)
-  const gitByCwd = useWorkbenchStore((s) => s.gitByCwd)
+  const currentTab = useWorkbenchStore(useShallow((s) => {
+    if (!s.rightDrawerOpen) return null
+    const tab =
+      s.tabs.find((t) => t.id === s.focusedPaneTabId) ||
+      s.tabs.find((t) => t.id === s.activeTabId) ||
+      s.tabs[0]
+    if (!tab) return null
+    return {
+      id: tab.id,
+      cwd: tab.cwd,
+      accountId: tab.accountId,
+      changedFiles: s.gitByCwd[tab.cwd]?.files.length || 0,
+      teamCount: s.agentTeams.length
+    }
+  }))
 
   const [width, setWidth] = useState(() => drawerWidthFor(window.innerWidth))
   useEffect(() => {
@@ -33,16 +43,7 @@ export const RightDrawer: React.FC = () => {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  if (!open) return null
-
-  const currentTab =
-    tabs.find((t) => t.id === focusedPaneTabId) ||
-    tabs.find((t) => t.id === activeTabId) ||
-    tabs[0]
-
   if (!currentTab) return null
-
-  const changedFiles = gitByCwd[currentTab.cwd]?.files.length || 0
 
   return (
     <aside
@@ -53,7 +54,7 @@ export const RightDrawer: React.FC = () => {
         <div role="tablist" aria-label="面板" className="app-no-drag flex items-center gap-1">
           {DRAWER_TABS.map(({ id, label, Icon }) => {
             const badge =
-              id === 'diff' ? changedFiles : id === 'teams' ? agentTeams.length : 0
+              id === 'diff' ? currentTab.changedFiles : id === 'teams' ? currentTab.teamCount : 0
             return (
               <button
                 key={id}
@@ -109,4 +110,4 @@ export const RightDrawer: React.FC = () => {
       </div>
     </aside>
   )
-}
+})

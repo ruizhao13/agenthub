@@ -63,6 +63,7 @@ import {
 } from './chatTools'
 import { claudeAppStartedAt } from './claudeAppRecords'
 import { resolveClaudeBinary } from './claudeBinary'
+import { PromptInput } from './claudePromptInput'
 import type { GitService } from './gitService'
 import { detectRateLimitText, parseResetTime } from './rateLimit'
 import type { SessionIndexService } from './sessionIndex'
@@ -89,47 +90,8 @@ interface ActiveRunHandle {
   failed?: boolean
   /** Stopped by the user, or replaced by a newer turn of the same tab. */
   interrupted?: boolean
-}
-
-/**
- * A turn's input to Claude Code: its first message, then any the user sends while it runs. While
- * it is open, Claude Code gives a new message to Claude with the next tool result, or runs it as
- * the next turn right after this one. Closing it lets Claude Code finish what it already has and
- * exit; messages pushed before the close are still delivered.
- */
-class PromptInput {
-  private queue: SDKUserMessage[]
-  private wake: (() => void) | null = null
-  private closed = false
-
-  constructor(first: SDKUserMessage) {
-    this.queue = [first]
-  }
-
-  get isOpen(): boolean {
-    return !this.closed
-  }
-
-  push(msg: SDKUserMessage): boolean {
-    if (this.closed) return false
-    this.queue.push(msg)
-    this.wake?.()
-    return true
-  }
-
-  close(): void {
-    this.closed = true
-    this.wake?.()
-  }
-
-  async *stream(): AsyncGenerator<SDKUserMessage> {
-    for (;;) {
-      while (this.queue.length > 0) yield this.queue.shift() as SDKUserMessage
-      if (this.closed) return
-      await new Promise<void>((resolve) => (this.wake = resolve))
-      this.wake = null
-    }
-  }
+  /** Deliver accumulated text before an approval, status change or interruption. */
+  flushPendingText?: () => void
 }
 
 /**
@@ -196,6 +158,7 @@ interface LastPromptRecord {
 }
 
 const INTERRUPT_GRACE_MS = 3000
+const STREAM_UPDATE_INTERVAL_MS = 80
 
 function buildStructuredPromptText(text: string, quotes: QuoteItem[]): string {
   return buildQuotedPrompt(text, quotes)
@@ -359,6 +322,7 @@ export class ClaudeSessionRunner {
     run: ActiveRunHandle,
     evt: Omit<StreamEventEnvelope, 'runId'>
   ): void {
+    if (evt.kind !== 'message_upsert') run.flushPendingText?.()
     const tagged: StreamEventEnvelope = { ...evt, runId: run.runId }
     this.emitEvent(tagged)
   }
@@ -377,6 +341,7 @@ export class ClaudeSessionRunner {
   public async interruptTab(tabId: string): Promise<boolean> {
     const handle = this.activeRuns.get(tabId)
     if (!handle) return false
+    handle.flushPendingText?.()
     handle.interrupted = true
     // Detach first: whatever this turn does while shutting down must not touch a newer turn.
     this.activeRuns.delete(tabId)
@@ -882,6 +847,7 @@ export class ClaudeSessionRunner {
     const effort = isEffortLevel(payload.effort) ? payload.effort : DEFAULT_EFFORT
     // An inherited CLAUDE_CODE_EFFORT_LEVEL would silently override `--effort`
     delete env.CLAUDE_CODE_EFFORT_LEVEL
+    env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = '1'
     const sdkPermMode = runHandle.expectedSdkMode as PermissionMode
     // Rules the user allowed for the whole session; a fork starts with its source's
     const sessionAllowRules = this.sessionIndex.getSessionAllowRules(target.resume || '')
@@ -1203,6 +1169,7 @@ export class ClaudeSessionRunner {
     const bindDiscoveredSession = (sid: string): void => {
       if (!sid) return
       if (runHandle.sessionId !== sid) {
+        runHandle.flushPendingText?.()
         runHandle.sessionId = sid
         this.lastSessionByTab.set(payload.tabId, sid)
         const attempt = this.lastPromptByTab.get(payload.tabId)
@@ -1223,8 +1190,18 @@ export class ClaudeSessionRunner {
       }
     }
 
+    let partialTimer: NodeJS.Timeout | null = null
+    let nextPartialAt = 0
+    // message_stop, the next message_start and iterator cleanup can all finalize one message.
+    let finalAlreadySent = false
     const pushStreamingUpsert = (isFinal = false): void => {
-      if (streamingBlocks.length === 0) return
+      if (partialTimer) {
+        clearTimeout(partialTimer)
+        partialTimer = null
+      }
+      if (streamingBlocks.length === 0 || (isFinal && finalAlreadySent)) return
+      finalAlreadySent = isFinal
+      nextPartialAt = performance.now() + STREAM_UPDATE_INTERVAL_MS
       const turn: ChatTurnMessage = {
         id: streamingTurnId,
         role: 'assistant',
@@ -1246,8 +1223,22 @@ export class ClaudeSessionRunner {
       })
     }
 
+    // Text and thinking arrive a few characters at a time. Copy the accumulated blocks only
+    // when sending them. A block boundary or final message sends the latest content immediately.
+    const schedulePartial = (): void => {
+      finalAlreadySent = false
+      if (runHandle.interrupted) return
+      const remaining = nextPartialAt - performance.now()
+      if (remaining <= 0) pushStreamingUpsert()
+      else if (!partialTimer) partialTimer = setTimeout(pushStreamingUpsert, remaining)
+    }
+    runHandle.flushPendingText = () => {
+      if (partialTimer) pushStreamingUpsert()
+    }
+
     try {
       for await (const msg of sdkQuery) {
+        input.observe(msg)
         this.handleSdkMessage(
           msg,
           payload,
@@ -1259,6 +1250,7 @@ export class ClaudeSessionRunner {
           {
             getTurnId: () => streamingTurnId,
             resetTurn: (newId: string, model?: string) => {
+              finalAlreadySent = false
               streamingTurnId = newId
               streamingBlocks = []
               blockByIndex.clear()
@@ -1276,9 +1268,11 @@ export class ClaudeSessionRunner {
             toolBlocksById,
             thinkingStartedAt,
             setModel: (m: string) => {
+              if (streamingModel !== m) finalAlreadySent = false
               streamingModel = m
             },
-            pushStreamingUpsert
+            pushStreamingUpsert,
+            schedulePartial
           }
         )
       }
@@ -1310,6 +1304,7 @@ export class ClaudeSessionRunner {
     } finally {
       input.close()
       pushStreamingUpsert(true)
+      runHandle.flushPendingText = undefined
       // A newer turn may already own this tab (retry / relay / interrupt + resend); leave it alone
       if (this.activeRuns.get(payload.tabId) === runHandle) {
         this.activeRuns.delete(payload.tabId)
@@ -1381,6 +1376,7 @@ export class ClaudeSessionRunner {
       thinkingStartedAt: Map<number, number>
       setModel: (m: string) => void
       pushStreamingUpsert: (isFinal?: boolean) => void
+      schedulePartial: () => void
     }
   ): void {
     if ('session_id' in msg && typeof msg.session_id === 'string') {
@@ -1471,10 +1467,10 @@ export class ClaudeSessionRunner {
           blk.thinking += delta.thinking || ''
           const started = ctx.thinkingStartedAt.get(ev.index)
           if (started) blk.durationMs = Date.now() - started
-          ctx.pushStreamingUpsert(false)
+          ctx.schedulePartial()
         } else if (delta.type === 'text_delta' && blk.type === 'text') {
           blk.text += delta.text || ''
-          ctx.pushStreamingUpsert(false)
+          ctx.schedulePartial()
         } else if (
           delta.type === 'input_json_delta' &&
           blk.type === 'tool_use'
@@ -1596,9 +1592,6 @@ export class ClaudeSessionRunner {
     }
 
     if (msg.type === 'result') {
-      // The turn is done: Claude Code finishes what it already has (a message sent meanwhile
-      // runs as the next turn) and exits. A message sent after this goes out as a new turn.
-      runHandle.input?.close()
       if (msg.is_error) {
         const errCombined =
           'errors' in msg && Array.isArray(msg.errors)

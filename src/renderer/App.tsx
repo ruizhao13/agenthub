@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useLayoutEffect, useRef } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Columns2,
   FileDiff,
@@ -16,7 +17,7 @@ import { AccountManagerModal } from './components/accounts/AccountManagerModal'
 import { SessionPane } from './components/chat/SessionPane'
 import { RightDrawer, drawerWidthFor } from './components/drawer/RightDrawer'
 import { SelectionQuotePopover } from './components/quote/SelectionQuotePopover'
-import { readSavedTheme, useWorkbenchStore } from './store/useWorkbenchStore'
+import { readSavedTheme, useWorkbenchStore, type WorkbenchTab } from './store/useWorkbenchStore'
 
 const SIDEBAR_WIDTH = 276
 /** Below this, the conversation column gets too cramped, so the sidebar steps aside. */
@@ -27,24 +28,109 @@ const HEADER_PILL =
 const HEADER_PILL_IDLE =
   'border-claude-border bg-claude-surface/70 text-claude-text/75 hover:text-claude-text'
 
+const TabButton = React.memo(function TabButton({ tabId, shown }: {
+  tabId: string
+  shown: boolean
+}) {
+  const { title, accountLabel, status, unread } = useWorkbenchStore(
+    useShallow((s) => {
+      const tab = s.tabs.find((t) => t.id === tabId)
+      return {
+        title: tab?.title || '',
+        accountLabel: s.accounts.find((a) => a.id === tab?.accountId)?.label,
+        status: tab?.status || 'idle',
+        unread: Boolean(tab?.sessionId && s.unreadSessionIds.includes(tab.sessionId))
+      }
+    })
+  )
+  const setActiveTab = useWorkbenchStore((s) => s.setActiveTab)
+  const closeTab = useWorkbenchStore((s) => s.closeTab)
+  return (
+    <div
+      role="tab"
+      aria-selected={shown}
+      tabIndex={0}
+      title={accountLabel ? `${title}\n账号：${accountLabel}` : title}
+      onClick={() => setActiveTab(tabId)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          setActiveTab(tabId)
+        }
+      }}
+      className={`group flex min-w-[96px] max-w-[210px] shrink cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition ${
+        shown
+          ? 'bg-claude-surface font-medium text-claude-text shadow-sm ring-1 ring-claude-border'
+          : 'text-claude-text/70 hover:bg-claude-text/[0.05] hover:text-claude-text'
+      }`}
+    >
+      <span className="min-w-0 flex-1 truncate">{title}</span>
+      {/* The chat's status dot sits where the close button appears on hover */}
+      <span className="relative ml-0.5 flex shrink-0">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            closeTab(tabId)
+          }}
+          aria-label={`关闭「${title}」`}
+          className="peer rounded p-0.5 text-claude-muted opacity-0 transition hover:bg-claude-text/10 hover:text-claude-text focus-visible:opacity-100 group-hover:opacity-100"
+        >
+          <X className="h-3 w-3" />
+        </button>
+        <span className="pointer-events-none absolute inset-0 flex items-center justify-center transition group-hover:opacity-0 peer-focus-visible:opacity-0">
+          <StatusDot status={status} unread={unread} />
+        </span>
+      </span>
+    </div>
+  )
+})
+
+const MemoSessionPane = React.memo(SessionPane)
+
+const TabPane = React.memo(function TabPane({ tabId, visible, focused, split }: {
+  tabId: string
+  visible: boolean
+  focused: boolean
+  split: boolean
+}) {
+  const visibleTab = useWorkbenchStore((s) =>
+    visible ? s.tabs.find((t) => t.id === tabId) : undefined
+  )
+  // Keep local UI state (editors, expanded cards, selections) while hidden. The store
+  // continues receiving the run's events. Pick up its latest snapshot when shown again.
+  const lastVisibleTab = useRef<WorkbenchTab>()
+  useLayoutEffect(() => {
+    if (visibleTab) lastVisibleTab.current = visibleTab
+  }, [visibleTab])
+  const tab = visibleTab ?? lastVisibleTab.current
+  return (
+    <div className={visible ? 'flex min-w-0 flex-1' : 'hidden'}>
+      {tab && <MemoSessionPane tab={tab} isFocusedPane={focused} showPaneHeader={split} />}
+    </div>
+  )
+})
+
 export const App: React.FC = () => {
   const initialized = useWorkbenchStore((s) => s.initialized)
   const hydrate = useWorkbenchStore((s) => s.hydrate)
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed)
   const setSidebarCollapsed = useWorkbenchStore((s) => s.setSidebarCollapsed)
   const setTheme = useWorkbenchStore((s) => s.setTheme)
-  const tabs = useWorkbenchStore((s) => s.tabs)
+  const tabIds = useWorkbenchStore(useShallow((s) => s.tabs.map((t) => t.id)))
   const activeTabId = useWorkbenchStore((s) => s.activeTabId)
   const splitTabId = useWorkbenchStore((s) => s.splitTabId)
   const focusedPaneTabId = useWorkbenchStore((s) => s.focusedPaneTabId)
-  const accounts = useWorkbenchStore((s) => s.accounts)
-  const unreadSessionIds = useWorkbenchStore((s) => s.unreadSessionIds)
-  const agentTeams = useWorkbenchStore((s) => s.agentTeams)
-  const gitByCwd = useWorkbenchStore((s) => s.gitByCwd)
+  const primaryCwd = useWorkbenchStore((s) =>
+    (s.tabs.find((t) => t.id === s.activeTabId) || s.tabs[0])?.cwd
+  )
+  const changedFiles = useWorkbenchStore((s) => {
+    const cwd = s.tabs.find((t) => t.id === s.focusedPaneTabId)?.cwd || primaryCwd
+    return cwd ? s.gitByCwd[cwd]?.files.length || 0 : 0
+  })
+  const teamCount = useWorkbenchStore((s) => s.agentTeams.length)
   const rightDrawerOpen = useWorkbenchStore((s) => s.rightDrawerOpen)
 
-  const setActiveTab = useWorkbenchStore((s) => s.setActiveTab)
-  const closeTab = useWorkbenchStore((s) => s.closeTab)
   const toggleSplitView = useWorkbenchStore((s) => s.toggleSplitView)
   const openNewSessionModal = useWorkbenchStore((s) => s.openNewSessionModal)
   const setRightDrawer = useWorkbenchStore((s) => s.setRightDrawer)
@@ -135,13 +221,8 @@ export const App: React.FC = () => {
     )
   }
 
-  const primaryTab = tabs.find((t) => t.id === activeTabId) || tabs[0]
-  const secondaryTab = splitTabId
-    ? tabs.find((t) => t.id === splitTabId) || null
-    : null
-  const focusedTab =
-    tabs.find((t) => t.id === focusedPaneTabId) || primaryTab
-  const currentGit = focusedTab ? gitByCwd[focusedTab.cwd] : undefined
+  const primaryId = tabIds.includes(activeTabId) ? activeTabId : tabIds[0]
+  const secondaryId = splitTabId && tabIds.includes(splitTabId) ? splitTabId : null
 
   const toggleSidebar = (): void => {
     manualSidebarRef.current = true
@@ -177,58 +258,14 @@ export const App: React.FC = () => {
             </button>
 
             <div role="tablist" aria-label="打开的会话" className="flex min-w-0 items-center gap-1">
-              {tabs.map((t) => {
-                const isShown = t.id === activeTabId || t.id === splitTabId
-                const tabAcct = accounts.find((a) => a.id === t.accountId)
-                return (
-                  <div
-                    key={t.id}
-                    role="tab"
-                    aria-selected={isShown}
-                    tabIndex={0}
-                    title={tabAcct ? `${t.title}\n账号：${tabAcct.label}` : t.title}
-                    onClick={() => setActiveTab(t.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        setActiveTab(t.id)
-                      }
-                    }}
-                    className={`group flex min-w-[96px] max-w-[210px] shrink cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition ${
-                      isShown
-                        ? 'bg-claude-surface font-medium text-claude-text shadow-sm ring-1 ring-claude-border'
-                        : 'text-claude-text/70 hover:bg-claude-text/[0.05] hover:text-claude-text'
-                    }`}
-                  >
-                    <span className="min-w-0 flex-1 truncate">{t.title}</span>
-                    {/* The chat's status dot sits where the close button appears on hover */}
-                    <span className="relative ml-0.5 flex shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          closeTab(t.id)
-                        }}
-                        aria-label={`关闭「${t.title}」`}
-                        className="peer rounded p-0.5 text-claude-muted opacity-0 transition hover:bg-claude-text/10 hover:text-claude-text focus-visible:opacity-100 group-hover:opacity-100"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                      <span className="pointer-events-none absolute inset-0 flex items-center justify-center transition group-hover:opacity-0 peer-focus-visible:opacity-0">
-                        <StatusDot
-                          status={t.status}
-                          unread={Boolean(t.sessionId && unreadSessionIds.includes(t.sessionId))}
-                        />
-                      </span>
-                    </span>
-                  </div>
-                )
-              })}
+              {tabIds.map((id) => (
+                <TabButton key={id} tabId={id} shown={id === activeTabId || id === splitTabId} />
+              ))}
             </div>
 
             <button
               type="button"
-              onClick={() => openNewSessionModal(primaryTab?.cwd || null)}
+              onClick={() => openNewSessionModal(primaryCwd || null)}
               title="新建对话"
               aria-label="新建对话"
               className="shrink-0 rounded-lg p-1.5 text-claude-muted transition hover:bg-claude-text/[0.06] hover:text-claude-text"
@@ -264,9 +301,9 @@ export const App: React.FC = () => {
                 >
                   <FileDiff className="h-3.5 w-3.5" />
                   <span className="pill-label">Diff</span>
-                  {currentGit && currentGit.files.length > 0 && (
+                  {changedFiles > 0 && (
                     <span className="rounded-full bg-emerald-500/15 px-1.5 font-mono text-2xs text-emerald-700 dark:text-emerald-400">
-                      {currentGit.files.length}
+                      {changedFiles}
                     </span>
                   )}
                 </button>
@@ -279,9 +316,9 @@ export const App: React.FC = () => {
                 >
                   <Users className="h-3.5 w-3.5" />
                   <span className="pill-label">Teams</span>
-                  {agentTeams.length > 0 && (
+                  {teamCount > 0 && (
                     <span className="rounded-full bg-claude-accent px-1.5 text-2xs text-white">
-                      {agentTeams.length}
+                      {teamCount}
                     </span>
                   )}
                 </button>
@@ -302,26 +339,15 @@ export const App: React.FC = () => {
 
         {/* Session panes (kept alive), optionally two side by side */}
         <div className="flex min-h-0 flex-1 divide-x divide-claude-border">
-          {tabs.map((tab) => {
-            const isPrimary = tab.id === primaryTab?.id
-            const isSecondary = Boolean(
-              secondaryTab && tab.id === secondaryTab.id && !isPrimary
-            )
-            const visible = isPrimary || isSecondary
-
-            return (
-              <div
-                key={tab.id}
-                className={visible ? 'flex min-w-0 flex-1' : 'hidden'}
-              >
-                <SessionPane
-                  tab={tab}
-                  isFocusedPane={tab.id === focusedPaneTabId}
-                  showPaneHeader={Boolean(secondaryTab)}
-                />
-              </div>
-            )
-          })}
+          {tabIds.map((id) => (
+            <TabPane
+              key={id}
+              tabId={id}
+              visible={id === primaryId || id === secondaryId}
+              focused={id === focusedPaneTabId}
+              split={Boolean(secondaryId)}
+            />
+          ))}
         </div>
       </main>
 

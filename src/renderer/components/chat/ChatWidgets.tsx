@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { memo, useEffect, useRef, useState } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -49,11 +49,11 @@ const BTN_GHOST =
 const SELECT =
   'rounded-lg border border-claude-border bg-claude-surface px-2.5 py-1.5 text-xs text-claude-text outline-none focus:border-claude-borderStrong'
 
-export const ThinkingCard: React.FC<{
+export const ThinkingCard = memo(function ThinkingCard({ thinking, durationMs, isStreaming }: {
   thinking: string
   durationMs?: number
   isStreaming?: boolean
-}> = ({ thinking, durationMs, isStreaming }) => {
+}) {
   const [expanded, setExpanded] = useState(false)
 
   return (
@@ -98,7 +98,7 @@ export const ThinkingCard: React.FC<{
       )}
     </div>
   )
-}
+})
 
 function summarizeToolInput(
   name: string,
@@ -239,9 +239,9 @@ function summarizeToolRun(tools: ToolUseBlock[]): string {
   return `${shown}${/[\x21-\x7e]$/.test(shown) ? ' ' : ''}等`
 }
 
-export const ToolCallCapsule: React.FC<{
+export const ToolCallCapsule = memo(function ToolCallCapsule({ block }: {
   block: Extract<ChatContentBlock, { type: 'tool_use' }>
-}> = ({ block }) => {
+}) {
   const [open, setOpen] = useState(false)
   const summary = summarizeToolInput(block.name, block.input)
   const failed = block.isError || block.status === 'error'
@@ -321,7 +321,7 @@ export const ToolCallCapsule: React.FC<{
       )}
     </div>
   )
-}
+})
 
 export type StepItem = {
   key: string
@@ -334,7 +334,7 @@ export type StepItem = {
  * Shows a single summary row ("执行了 N 个操作 · Bash ×3 · WebSearch");
  * while a step is in flight it shows the live step instead.
  */
-export const ToolStepsGroup: React.FC<{ steps: StepItem[] }> = ({ steps }) => {
+export const ToolStepsGroup = memo(function ToolStepsGroup({ steps }: { steps: StepItem[] }) {
   const [open, setOpen] = useState(false)
 
   const tools = steps
@@ -418,7 +418,12 @@ export const ToolStepsGroup: React.FC<{ steps: StepItem[] }> = ({ steps }) => {
       )}
     </div>
   )
-}
+}, (a, b) =>
+  a.steps.length === b.steps.length && a.steps.every((step, i) => {
+    const next = b.steps[i]
+    return step.key === next.key && step.block === next.block && step.isStreaming === next.isStreaming
+  })
+)
 
 /** "npm test *、git status" — what "allow for this session" covers, kept short. */
 function sessionRulesLabel(rules: string[]): string {
@@ -1203,13 +1208,15 @@ const markdownComponents: Components = {
   pre: ({ node: _node, children, ...props }) => <CodeBlock {...props}>{children}</CodeBlock>
 }
 
-export const MarkdownBlock: React.FC<{ text: string; className?: string }> = ({
-  text,
-  className
-}) => (
-  <div className={`claude-prose text-claude-text ${className || ''}`}>
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-      {text}
-    </ReactMarkdown>
-  </div>
-)
+export const MarkdownBlock = memo(function MarkdownBlock({ text, className }: {
+  text: string
+  className?: string
+}) {
+  return (
+    <div className={`claude-prose text-claude-text ${className || ''}`}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+})

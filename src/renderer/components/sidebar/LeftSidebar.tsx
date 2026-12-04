@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ChevronDown,
   ChevronRight,
@@ -268,16 +269,29 @@ function filterGroupSessions(
   }
 }
 
-export const LeftSidebar: React.FC = () => {
+export const LeftSidebar = React.memo(function LeftSidebar() {
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed)
   const search = useWorkbenchStore((s) => s.sidebarSearch)
   const setSearch = useWorkbenchStore((s) => s.setSidebarSearch)
   const projectGroups = useWorkbenchStore((s) => s.projectGroups)
   const setProjectGroups = useWorkbenchStore((s) => s.setProjectGroups)
   const accounts = useWorkbenchStore((s) => s.accounts)
-  const tabs = useWorkbenchStore((s) => s.tabs)
-  const activeTabId = useWorkbenchStore((s) => s.activeTabId)
-  const splitTabId = useWorkbenchStore((s) => s.splitTabId)
+  const activeSessionIds = useWorkbenchStore(useShallow((s) => {
+    const ids = new Set<string>()
+    for (const tab of s.tabs) {
+      if (tab.sessionId && (tab.id === s.activeTabId || tab.id === s.splitTabId)) {
+        ids.add(tab.sessionId)
+      }
+    }
+    return ids
+  }))
+  const liveStatusBySessionId = useWorkbenchStore(useShallow((s) => {
+    const statuses = new Map<string, SessionRunStatus>()
+    for (const tab of s.tabs) {
+      if (tab.sessionId && tab.status !== 'idle') statuses.set(tab.sessionId, tab.status)
+    }
+    return statuses
+  }))
   const unreadSessionIds = useWorkbenchStore((s) => s.unreadSessionIds)
   const openHistoricalSession = useWorkbenchStore((s) => s.openHistoricalSession)
   const openNewSessionModal = useWorkbenchStore((s) => s.openNewSessionModal)
@@ -311,24 +325,6 @@ export const LeftSidebar: React.FC = () => {
     ok: boolean
     text: string
   } | null>(null)
-
-  const activeSessionIds = useMemo(() => {
-    const activeTab = tabs.find((t) => t.id === activeTabId)
-    const splitTab = tabs.find((t) => t.id === splitTabId)
-    return new Set(
-      [activeTab?.sessionId, splitTab?.sessionId].filter(Boolean) as string[]
-    )
-  }, [tabs, activeTabId, splitTabId])
-
-  const liveStatusBySessionId = useMemo(() => {
-    const map = new Map<string, SessionRunStatus>()
-    for (const t of tabs) {
-      if (t.sessionId && t.status !== 'idle') {
-        map.set(t.sessionId, t.status)
-      }
-    }
-    return map
-  }, [tabs])
 
   const unread = useMemo(() => new Set(unreadSessionIds), [unreadSessionIds])
 
@@ -985,4 +981,4 @@ export const LeftSidebar: React.FC = () => {
       </div>
     </aside>
   )
-}
+})

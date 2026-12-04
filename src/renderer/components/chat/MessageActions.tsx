@@ -11,16 +11,21 @@ import { copyText } from '@renderer/lib/clipboard'
 import { formatFullDateTime, formatMessageTime } from '@renderer/lib/format'
 import { useWorkbenchStore, type WorkbenchTab } from '@renderer/store/useWorkbenchStore'
 
-// One shared timer re-renders every "3 分钟前" label; it only runs while some label is mounted.
+export type MessageActionTab = Pick<
+  WorkbenchTab, 'id' | 'cwd' | 'sessionId' | 'snapshots' | 'status' | 'vendor'
+>
+
+// A shared clock checks mounted labels; React updates only those whose text has changed.
 const clockListeners = new Set<() => void>()
 let clockTimer: ReturnType<typeof setInterval> | null = null
-let clockTick = 0
+let clockTime: number | undefined
 
 function subscribeClock(onTick: () => void): () => void {
   clockListeners.add(onTick)
   if (!clockTimer) {
+    clockTime = Date.now()
     clockTimer = setInterval(() => {
-      clockTick++
+      clockTime = Date.now()
       clockListeners.forEach((l) => l())
     }, 30_000)
   }
@@ -29,15 +34,16 @@ function subscribeClock(onTick: () => void): () => void {
     if (clockListeners.size === 0 && clockTimer) {
       clearInterval(clockTimer)
       clockTimer = null
+      clockTime = undefined
     }
   }
 }
 
 const MessageTime: React.FC<{ ts: number }> = ({ ts }) => {
-  useSyncExternalStore(subscribeClock, () => clockTick)
+  const label = useSyncExternalStore(subscribeClock, () => formatMessageTime(ts, clockTime))
   return (
     <span title={formatFullDateTime(ts)} className="px-1 text-2xs text-claude-muted">
-      {formatMessageTime(ts)}
+      {label}
     </span>
   )
 }
@@ -85,7 +91,7 @@ function messageText(msg: ChatTurnMessage): string {
     .trim()
 }
 
-function isBusy(tab: WorkbenchTab): boolean {
+function isBusy(tab: MessageActionTab): boolean {
   return (
     tab.status === 'running' ||
     tab.status === 'waiting_permission' ||
@@ -110,7 +116,7 @@ function focusComposer(tabId: string): void {
  * point restores the files touched up to its turn to their state before that turn, so going
  * from the newest back to this message's own point also covers files first changed later.
  */
-function snapshotsSince(tab: WorkbenchTab, msg: ChatTurnMessage): FileSnapshotPoint[] {
+function snapshotsSince(tab: MessageActionTab, msg: ChatTurnMessage): FileSnapshotPoint[] {
   const own = tab.snapshots.find((s) => s.messageId === msg.uuid)
   const since = own ? own.timestamp : msg.timestamp
   return tab.snapshots
@@ -122,7 +128,7 @@ type RewindChoice = 'both' | 'code'
 
 /** The rewind button and its menu: restore code, conversation or both to before this message. */
 const RewindMenu: React.FC<{
-  tab: WorkbenchTab
+  tab: MessageActionTab
   msg: ChatTurnMessage
   disabled: boolean
   open: boolean
@@ -321,7 +327,7 @@ const RewindMenu: React.FC<{
  * positioned), so showing it never moves the chat. The parent element needs `group relative`.
  */
 export const UserMessageActions: React.FC<{
-  tab: WorkbenchTab
+  tab: MessageActionTab
   msg: ChatTurnMessage
   onEdit: () => void
 }> = ({ tab, msg, onEdit }) => {
@@ -389,7 +395,7 @@ export const UserMessageActions: React.FC<{
  * reply still streams.
  */
 export const AssistantMessageActions: React.FC<{
-  tab: WorkbenchTab
+  tab: MessageActionTab
   msgs: ChatTurnMessage[]
   isLatest: boolean
 }> = ({ tab, msgs, isLatest }) => {
@@ -434,18 +440,15 @@ export const AssistantMessageActions: React.FC<{
 }
 
 export const UserMessageEditor: React.FC<{
-  tab: WorkbenchTab
+  tab: MessageActionTab
   msg: ChatTurnMessage
+  first: boolean
   onClose: () => void
-}> = ({ tab, msg, onClose }) => {
+}> = ({ tab, msg, first, onClose }) => {
   const sendTabPrompt = useWorkbenchStore((s) => s.sendTabPrompt)
   const [text, setText] = useState(() => messageText(msg))
   const ref = useRef<HTMLTextAreaElement | null>(null)
   const busy = isBusy(tab)
-  const idx = tab.messages.findIndex((m) => m.id === msg.id)
-  const first = !tab.messages
-    .slice(0, Math.max(0, idx))
-    .some((m) => m.role === 'user' || m.role === 'assistant')
   const carriesExtras =
     msg.blocks.some((b) => b.type === 'image') ||
     (msg.quotes?.length ?? 0) > 0 ||
