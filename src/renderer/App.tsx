@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   Columns2,
@@ -19,12 +19,31 @@ import { RightDrawer, drawerWidthFor } from './components/drawer/RightDrawer'
 import { SelectionQuotePopover } from './components/quote/SelectionQuotePopover'
 import { readSavedTheme, useWorkbenchStore, type WorkbenchTab } from './store/useWorkbenchStore'
 
-const SIDEBAR_WIDTH = 276
+const DEFAULT_SIDEBAR_WIDTH = 276
+const MIN_SIDEBAR_WIDTH = 208
+const MAX_SIDEBAR_WIDTH = 520
+const SIDEBAR_WIDTH_KEY = 'agenthub.sidebar.width'
 /** Below this, the conversation column gets too cramped, so the sidebar steps aside. */
 const MIN_CENTER_WIDTH = 560
 
+function availableSidebarWidth(windowWidth: number, drawerOpen: boolean): number {
+  return windowWidth - MIN_CENTER_WIDTH - (drawerOpen ? drawerWidthFor(windowWidth) : 0)
+}
+
+function readSidebarWidth(): number {
+  try {
+    const width = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY))
+    if (Number.isInteger(width) && width >= MIN_SIDEBAR_WIDTH && width <= MAX_SIDEBAR_WIDTH) {
+      return width
+    }
+  } catch {
+    // Use the default when storage is unavailable.
+  }
+  return DEFAULT_SIDEBAR_WIDTH
+}
+
 const HEADER_PILL =
-  'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition'
+  'app-no-drag inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition'
 const HEADER_PILL_IDLE =
   'border-claude-border bg-claude-surface/70 text-claude-text/75 hover:text-claude-text'
 
@@ -117,7 +136,9 @@ export const App: React.FC = () => {
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed)
   const setSidebarCollapsed = useWorkbenchStore((s) => s.setSidebarCollapsed)
   const setTheme = useWorkbenchStore((s) => s.setTheme)
-  const tabIds = useWorkbenchStore(useShallow((s) => s.tabs.map((t) => t.id)))
+  const tabIds = useWorkbenchStore(
+    useShallow((s) => s.tabs.filter((t) => !t.background).map((t) => t.id))
+  )
   const activeTabId = useWorkbenchStore((s) => s.activeTabId)
   const splitTabId = useWorkbenchStore((s) => s.splitTabId)
   const focusedPaneTabId = useWorkbenchStore((s) => s.focusedPaneTabId)
@@ -137,6 +158,14 @@ export const App: React.FC = () => {
 
   const autoCollapsedRef = useRef(false)
   const manualSidebarRef = useRef(false)
+  const resizeStart = useRef<{ pointerId: number; x: number; width: number } | null>(null)
+  const [preferredSidebarWidth, setPreferredSidebarWidth] = useState(readSidebarWidth)
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth)
+  const maxSidebarWidth = Math.max(
+    MIN_SIDEBAR_WIDTH,
+    Math.min(MAX_SIDEBAR_WIDTH, availableSidebarWidth(windowWidth, rightDrawerOpen))
+  )
+  const sidebarWidth = Math.min(preferredSidebarWidth, maxSidebarWidth)
 
   useEffect(() => {
     hydrate()
@@ -186,15 +215,23 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener('change', onChange)
   }, [setTheme])
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(preferredSidebarWidth))
+    } catch {
+      // The width still applies to the current window.
+    }
+  }, [preferredSidebarWidth])
+
   // Keep the conversation readable: when the drawer leaves too little room,
   // hide the sidebar, and bring it back once there is space again.
   useEffect(() => {
     manualSidebarRef.current = false
     const check = (): void => {
-      if (manualSidebarRef.current) return
       const width = window.innerWidth
-      const drawer = rightDrawerOpen ? drawerWidthFor(width) : 0
-      const tooNarrow = width - SIDEBAR_WIDTH - drawer < MIN_CENTER_WIDTH
+      setWindowWidth(width)
+      if (manualSidebarRef.current) return
+      const tooNarrow = availableSidebarWidth(width, rightDrawerOpen) < MIN_SIDEBAR_WIDTH
       const collapsedNow = useWorkbenchStore.getState().sidebarCollapsed
       if (tooNarrow && !collapsedNow) {
         autoCollapsedRef.current = true
@@ -230,6 +267,13 @@ export const App: React.FC = () => {
     setSidebarCollapsed(!sidebarCollapsed)
   }
 
+  const resizeSidebar = (width: number): void => {
+    const nextWidth = Math.round(Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxSidebarWidth, width)))
+    setPreferredSidebarWidth((current) =>
+      Math.min(current, maxSidebarWidth) === nextWidth ? current : nextWidth
+    )
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-claude-bg text-claude-text">
       <SelectionQuotePopover />
@@ -237,27 +281,68 @@ export const App: React.FC = () => {
       <AccountManagerModal />
       <NewSessionModal />
 
-      <LeftSidebar />
+      <div hidden={sidebarCollapsed} className="relative h-full shrink-0" style={{ width: sidebarWidth }}>
+        <LeftSidebar />
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-label="调整侧边栏宽度"
+          aria-controls="workbench-sidebar"
+          aria-orientation="vertical"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={maxSidebarWidth}
+          aria-valuenow={sidebarWidth}
+          title="拖动调整侧边栏宽度"
+          onPointerDown={(e) => {
+            if (!e.isPrimary || e.button !== 0) return
+            e.preventDefault()
+            e.currentTarget.setPointerCapture(e.pointerId)
+            resizeStart.current = { pointerId: e.pointerId, x: e.clientX, width: sidebarWidth }
+          }}
+          onPointerMove={(e) => {
+            const start = resizeStart.current
+            if (start?.pointerId === e.pointerId) resizeSidebar(start.width + e.clientX - start.x)
+          }}
+          onLostPointerCapture={(e) => {
+            if (resizeStart.current?.pointerId === e.pointerId) resizeStart.current = null
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+            e.preventDefault()
+            resizeSidebar(sidebarWidth + (e.key === 'ArrowLeft' ? -16 : 16))
+          }}
+          className="app-no-drag group absolute inset-y-0 -right-1 z-10 flex w-2 cursor-col-resize touch-none justify-center focus-visible:outline-none"
+        >
+          <span
+            aria-hidden="true"
+            className="pointer-events-none w-0.5 group-hover:bg-claude-accent/70 group-active:bg-claude-accent group-focus-visible:bg-claude-accent"
+          />
+        </div>
+      </div>
 
       <main className="center-column flex min-w-0 flex-1 flex-col">
         {/* Title bar: tabs on the left, panels on the right */}
         <header
-          className={`app-drag flex h-12 shrink-0 items-center justify-between gap-2 border-b border-claude-border bg-claude-bg px-3 ${
+          className={`app-drag flex h-12 shrink-0 items-center justify-between gap-4 border-b border-claude-border bg-claude-bg px-3 ${
             sidebarCollapsed ? 'pl-[78px]' : ''
           }`}
         >
-          <div className="app-no-drag no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          <div className="flex min-w-0 items-center gap-1">
             <button
               type="button"
               onClick={toggleSidebar}
               title={sidebarCollapsed ? '显示侧边栏' : '隐藏侧边栏'}
               aria-label={sidebarCollapsed ? '显示侧边栏' : '隐藏侧边栏'}
-              className="shrink-0 rounded-lg p-1.5 text-claude-muted transition hover:bg-claude-text/[0.06] hover:text-claude-text"
+              className="app-no-drag shrink-0 rounded-lg p-1.5 text-claude-muted transition hover:bg-claude-text/[0.06] hover:text-claude-text"
             >
               <PanelLeft className="h-4 w-4" />
             </button>
 
-            <div role="tablist" aria-label="打开的会话" className="flex min-w-0 items-center gap-1">
+            <div
+              role="tablist"
+              aria-label="打开的会话"
+              className="app-no-drag no-scrollbar -m-0.5 flex min-w-0 items-center gap-1 overflow-x-auto p-0.5"
+            >
               {tabIds.map((id) => (
                 <TabButton key={id} tabId={id} shown={id === activeTabId || id === splitTabId} />
               ))}
@@ -268,13 +353,13 @@ export const App: React.FC = () => {
               onClick={() => openNewSessionModal(primaryCwd || null)}
               title="新建对话"
               aria-label="新建对话"
-              className="shrink-0 rounded-lg p-1.5 text-claude-muted transition hover:bg-claude-text/[0.06] hover:text-claude-text"
+              className="app-no-drag shrink-0 rounded-lg p-1.5 text-claude-muted transition hover:bg-claude-text/[0.06] hover:text-claude-text"
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
           </div>
 
-          <div className="app-no-drag flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => toggleSplitView()}

@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react'
-import { FolderOpen, GitBranch, Loader2 } from 'lucide-react'
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { FolderOpen, GitBranch, Loader2, X } from 'lucide-react'
 import {
   AskUserQuestionCard,
   ErrorNotice,
@@ -33,8 +33,14 @@ export const SessionPane: React.FC<{
   const dismissErrorBanner = useWorkbenchStore((s) => s.dismissErrorBanner)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const contentRef = useRef<HTMLDivElement | null>(null)
+  const imagePreviewRef = useRef<HTMLDialogElement>(null)
+  const [imagePreviewSrc, setImagePreviewSrc] = useState<string | null>(null)
   /** The user message being edited in place, if any. */
   const [editingId, setEditingId] = useState<string | null>(null)
+
+  useLayoutEffect(() => {
+    if (imagePreviewSrc) imagePreviewRef.current?.showModal()
+  }, [imagePreviewSrc])
 
   const boundAccount = accounts.find((a) => a.id === tab.accountId)
 
@@ -174,6 +180,7 @@ export const SessionPane: React.FC<{
               canActOnLastError={!tab.errorBanner && !tab.rateLimitAlert && status !== 'running'}
               editingId={editingId}
               setEditingId={setEditingId}
+              onPreviewImage={setImagePreviewSrc}
             />
           )}
 
@@ -224,6 +231,33 @@ export const SessionPane: React.FC<{
       )}
 
       <ComposerBox tab={tab} />
+
+      <dialog
+        ref={imagePreviewRef}
+        aria-label="图片预览"
+        onClick={(event) => {
+          if (event.target === event.currentTarget) event.currentTarget.close()
+        }}
+        onClose={() => setImagePreviewSrc(null)}
+        className="app-no-drag fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-center justify-center overflow-hidden bg-transparent p-6 pt-14 open:flex backdrop:bg-black/80"
+      >
+        <button
+          type="button"
+          onClick={() => imagePreviewRef.current?.close()}
+          aria-label="关闭图片预览"
+          className="absolute right-4 top-4 rounded-full bg-white/10 p-2 text-white transition hover:bg-white/20"
+        >
+          <X className="h-5 w-5" aria-hidden="true" />
+        </button>
+        {imagePreviewSrc && (
+          <img
+            src={imagePreviewSrc}
+            alt="附带的图片"
+            draggable={false}
+            className="max-h-full max-w-full rounded-md object-contain"
+          />
+        )}
+      </dialog>
     </div>
   )
 }

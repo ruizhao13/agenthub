@@ -541,7 +541,7 @@ export const LeftSidebar = React.memo(function LeftSidebar() {
   }
 
   return (
-    <aside className="flex h-full w-[276px] shrink-0 select-none flex-col border-r border-claude-border bg-claude-sidebar">
+    <aside id="workbench-sidebar" className="flex h-full w-full select-none flex-col border-r border-claude-border bg-claude-sidebar">
       {/* Title bar zone: the macOS traffic lights sit on the left */}
       <div className="app-drag flex h-12 shrink-0 items-center justify-end gap-1 px-3 pt-1">
         <button

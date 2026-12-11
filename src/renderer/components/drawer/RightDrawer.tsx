@@ -51,7 +51,7 @@ export const RightDrawer = React.memo(function RightDrawer() {
       className="flex h-full shrink-0 flex-col border-l border-claude-border bg-claude-surface"
     >
       <div className="app-drag flex h-12 shrink-0 items-center justify-between border-b border-claude-border px-3">
-        <div role="tablist" aria-label="面板" className="app-no-drag flex items-center gap-1">
+        <div role="tablist" aria-label="面板" className="flex items-center gap-1">
           {DRAWER_TABS.map(({ id, label, Icon }) => {
             const badge =
               id === 'diff' ? currentTab.changedFiles : id === 'teams' ? currentTab.teamCount : 0
@@ -62,7 +62,7 @@ export const RightDrawer = React.memo(function RightDrawer() {
                 role="tab"
                 aria-selected={activeDrawerTab === id}
                 onClick={() => setRightDrawer(true, id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                className={`app-no-drag inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                   activeDrawerTab === id
                     ? 'bg-claude-elevated text-claude-text'
                     : 'text-claude-muted hover:text-claude-text'

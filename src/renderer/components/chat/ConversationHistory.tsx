@@ -111,12 +111,13 @@ const ForkNote: React.FC<{ tab: MessageActionTab; msg: Msg; text: string }> = ({
   )
 }
 
-const UserRow = memo(function UserRow({ tab, msg, editing, first, setEditingId }: {
+const UserRow = memo(function UserRow({ tab, msg, editing, first, setEditingId, onPreviewImage }: {
   tab: MessageActionTab
   msg: Msg
   editing: boolean
   first: boolean
   setEditingId: (id: string | null) => void
+  onPreviewImage: (src: string) => void
 }) {
   return (
     <div className="group relative flex flex-col items-end">
@@ -199,13 +200,24 @@ const UserRow = memo(function UserRow({ tab, msg, editing, first, setEditingId }
 
         {msg.blocks.map((b, idx) => {
           if (b.type === 'image') {
+            const src = `data:${b.mediaType};base64,${b.data}`
             return (
-              <img
+              <button
                 key={idx}
-                src={`data:${b.mediaType};base64,${b.data}`}
-                alt="附带的图片"
-                className="mb-2 max-h-60 rounded-xl border border-claude-border object-contain"
-              />
+                type="button"
+                onClick={() => onPreviewImage(src)}
+                aria-label="查看大图"
+                aria-haspopup="dialog"
+                title="查看大图"
+                className="mb-2 block max-w-full cursor-zoom-in rounded-xl"
+              >
+                <img
+                  src={src}
+                  alt="附带的图片"
+                  draggable={false}
+                  className="max-h-60 rounded-xl border border-claude-border object-contain hover:border-claude-borderStrong"
+                />
+              </button>
             )
           }
           if (b.type === 'text') {
@@ -386,10 +398,11 @@ interface ConversationHistoryProps {
   canActOnLastError: boolean
   editingId: string | null
   setEditingId: (id: string | null) => void
+  onPreviewImage: (src: string) => void
 }
 
 export const ConversationHistory = memo(function ConversationHistory({
-  messages, tab, accountId, vendorModels, canActOnLastError, editingId, setEditingId
+  messages, tab, accountId, vendorModels, canActOnLastError, editingId, setEditingId, onPreviewImage
 }: ConversationHistoryProps) {
   // The SDK emits one assistant message per model step (each tool call
   // round-trip). Merge consecutive assistant messages into a single "turn"
@@ -444,6 +457,7 @@ export const ConversationHistory = memo(function ConversationHistory({
           first={item.msg === first}
           editing={item.msg.id === editingId}
           setEditingId={setEditingId}
+          onPreviewImage={onPreviewImage}
         />
       )
     }

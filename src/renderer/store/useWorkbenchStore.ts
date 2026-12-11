@@ -42,6 +42,8 @@ import {
 export interface WorkbenchTab {
   id: string
   sessionId: string | null
+  /** Loaded for another chat's request, without a visible tab until opened by the user. */
+  background: boolean
   /** Which agent runs this chat; a chat keeps it once it has a session. */
   vendor: AgentVendor
   projectSlug: string
@@ -154,7 +156,7 @@ interface WorkbenchState {
 
   openHistoricalSession: (
     summary: SessionSummary,
-    /** `background`: add the tab without showing it (for a turn another chat asked for). */
+    /** `background`: load the chat for a turn another chat asked for. */
     opts?: { inNewTab?: boolean; inSplitPane?: boolean; background?: boolean }
   ) => Promise<void>
   createDraftTab: (opts: {
@@ -554,6 +556,7 @@ function makeDefaultTab(
   return {
     id: makeTabId(),
     sessionId: null,
+    background: false,
     projectSlug: cwd.replace(/[/.]/g, '-'),
     cwd,
     title: `新建对话 · ${folder}`,
@@ -752,8 +755,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setActiveTab: (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId)
+    if (!tab || tab.background) return
     set({ activeTabId: tabId, focusedPaneTabId: tabId })
-    if (tab?.cwd) {
+    if (tab.cwd) {
       get().refreshGitForCwd(tab.cwd)
     }
   },
@@ -770,8 +774,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return
     }
     const otherTab =
-      (targetTabId && state.tabs.find((t) => t.id === targetTabId)) ||
-      state.tabs.find((t) => t.id !== state.activeTabId)
+      (targetTabId && state.tabs.find((t) => !t.background && t.id === targetTabId)) ||
+      state.tabs.find((t) => !t.background && t.id !== state.activeTabId)
 
     if (otherTab) {
       set({ splitTabId: otherTab.id })
@@ -800,7 +804,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     set((state) => {
       const remaining = state.tabs.filter((t) => t.id !== tabId)
-      if (remaining.length === 0) {
+      const firstOpenTab = remaining.find((t) => !t.background)
+      if (!firstOpenTab) {
         const fallback = accountForVendor('claude', state.accounts) || state.accounts[0]
         const fallbackCwd = state.projectGroups[0]?.cwd || '/Users'
         const fresh = makeDefaultTab(
@@ -809,7 +814,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           chatDefaults(fallback, state.vendorModels)
         )
         return {
-          tabs: [fresh],
+          tabs: [...remaining, fresh],
           activeTabId: fresh.id,
           splitTabId: null,
           focusedPaneTabId: fresh.id
@@ -817,7 +822,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       const nextActive =
-        state.activeTabId === tabId ? remaining[0].id : state.activeTabId
+        state.activeTabId === tabId ? firstOpenTab.id : state.activeTabId
       const nextSplit =
         state.splitTabId === tabId
           ? null
@@ -840,10 +845,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const existing = state.tabs.find((t) => t.sessionId === summary.sessionId)
     if (existing) {
       if (opts?.background) return
+      const tabs = existing.background
+        ? state.tabs.map((t) => (t.id === existing.id ? { ...t, background: false } : t))
+        : state.tabs
       if (opts?.inSplitPane && existing.id !== state.activeTabId) {
-        set({ splitTabId: existing.id, focusedPaneTabId: existing.id })
+        set({ tabs, splitTabId: existing.id, focusedPaneTabId: existing.id })
       } else {
-        set({ activeTabId: existing.id, focusedPaneTabId: existing.id })
+        set({ tabs, activeTabId: existing.id, focusedPaneTabId: existing.id })
       }
       get().refreshGitForCwd(existing.cwd)
       return
@@ -873,14 +881,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ...(summary.permissionMode ? { permissionMode: summary.permissionMode } : {})
       }),
       sessionId: summary.sessionId,
+      background: opts?.background ?? false,
       projectSlug: summary.projectSlug,
       title: summary.title,
       status: summary.status,
       isLoadingHistory: true
     }
 
-    if (opts?.background && state.tabs.length > 0) {
-      // Opened for another chat's request: next to the others, without taking the screen
+    if (newTab.background) {
       set((s) => ({ tabs: [...s.tabs, newTab] }))
     } else if (opts?.inSplitPane) {
       set((s) => ({
@@ -952,6 +960,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         acct?.id || 'acct_default_home',
         chatDefaults(acct, state.vendorModels)
       ),
+      background,
       useWorktree,
       worktreeName,
       title: useWorktree && worktreeName
@@ -959,7 +968,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         : `新建对话 · ${cwd.split('/').filter(Boolean).pop() || 'Project'}`
     }
 
-    if (background && state.tabs.length > 0) {
+    if (background) {
       set((s) => ({ tabs: [...s.tabs, tab] }))
     } else if (inSplitPane) {
       set((s) => ({

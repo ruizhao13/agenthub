@@ -63,7 +63,7 @@ You are running in AgentHub, a Mac app that runs Claude Code chats on several ac
 - list_events: read a chat's conversation, oldest first; pass before_uuid to page back.
 - search_session_transcripts: find text in the chats' transcripts.
 - send_message: message a chat. A chat that is working gets it at its next step; an idle one starts a turn with it.
-- start_session: open a new chat (a new tab) with its first message. It starts right away and runs on its own. It does not see this conversation, so put what it needs in the message.
+- start_session: start a new chat in the background with its first message. It starts right away and runs on its own. It does not see this conversation, so put what it needs in the message.
 - set_session_permission_mode, set_session_title.
 
 When a chat you started, or messaged with notify_when_idle (on by default), ends that turn, AgentHub sends you a <side-sessions-event> message with the start of its last reply. Don't poll or wait for it: end your turn, and carry on when the note arrives.
@@ -393,7 +393,7 @@ export class ChatTools {
       ),
       sdk.tool(
         'start_session',
-        'Opens a new chat in a new AgentHub tab and sends it `prompt` as its first message; it starts at once and runs on its own, and you get a <side-sessions-event> note when that turn ends. It does not see this conversation: put the background it needs in the prompt. Optional: title, name (a short handle for later), cwd (default: your folder), model, permission_mode (default: yours). Claude.app\'s initiation, context, use_worktree and proposal_id are accepted and ignored.',
+        'Starts a new AgentHub chat in the background and sends it `prompt` as its first message; it starts at once and runs on its own, and you get a <side-sessions-event> note when that turn ends. It does not see this conversation: put the background it needs in the prompt. Optional: title, name (a short handle for later), cwd (default: your folder), model, permission_mode (default: yours). Claude.app\'s initiation, context, use_worktree and proposal_id are accepted and ignored.',
         {
           prompt: z.string().optional(),
           title: z.string().optional(),
@@ -657,7 +657,7 @@ export class ChatTools {
     const sessionId = await this.waitForSession(res.tabId)
     if (!sessionId) {
       return fail(
-        `新对话的标签页开了，但 Claude Code 没能在 ${START_TIMEOUT_MS / 1000} 秒内启动它：去 AgentHub 里看那个标签页（「${title}」）的提示。`
+        `已提交新对话「${title}」，但 Claude Code 在 ${START_TIMEOUT_MS / 1000} 秒内没有返回会话 ID。`
       )
     }
     if (self && this.tabWatchers.get(res.tabId) === self) {
@@ -673,7 +673,7 @@ export class ChatTools {
         ? ' 注意：它是空白的新对话，看不到你的对话内容，需要的背景都得写在 prompt 里。'
         : ''
     return ok(
-      `已开新对话「${title}」(session_id: ${sessionId})，在 AgentHub 的新标签页里，${PERMISSION_MODE_LABELS[mode]} 模式。它自己会跑；这一轮结束时你会收到 <side-sessions-event> 通知：不用等，先结束你这一轮。${forkNote}`
+      `已开新对话「${title}」(session_id: ${sessionId})，在 AgentHub 后台以${PERMISSION_MODE_LABELS[mode]}模式运行。这一轮结束时你会收到 <side-sessions-event> 通知：不用等，先结束你这一轮。${forkNote}`
     )
   }
 

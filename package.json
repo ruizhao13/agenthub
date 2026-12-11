@@ -50,6 +50,7 @@
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
+      "icon": "resources/AgentHub.png",
       "identity": null,
       "target": [
         "dir"
